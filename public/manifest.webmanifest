@@ -1,0 +1,10 @@
+{
+  "name": "PDF Bench",
+  "short_name": "PDF Bench",
+  "description": "Free PDF tools that run in your browser. No upload, no limits.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#f6f7fb",
+  "theme_color": "#1f3bd6",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}
