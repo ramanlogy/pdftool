@@ -3,27 +3,29 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PDF Bench – free PDF tools, no upload, no limits</title>
-<meta name="description" content="Merge, split, compress, sign, organize and convert PDFs for free. Everything runs in your browser: files are never uploaded. No sign-up, no limits, no watermark.">
-<meta name="theme-color" content="#1f3bd6">
+<title>Bench: 86 free tools, no upload</title>
+<meta name="description" content="86 free tools for PDFs, images, audio, video, text, invoices, QR codes, files and code. Everything runs in your browser, so files are never uploaded. No sign-up and no watermark.">
+<meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0b0b0d" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="stylesheet" href="style.css">
-<script src="vendor/pdf-lib.min.js" defer></script>
 <script type="module" src="app.js"></script>
 </head>
 <body>
 <header class="top">
-  <a class="brand" href="#"><img src="icon.svg" alt="" width="28" height="28"> PDF Bench</a>
-  <span class="pill">Free · Private · No limits</span>
+  <div class="wrap in">
+    <a class="brand" href="#"><img src="icon.svg" alt="" width="26" height="26"> Bench</a>
+    <nav aria-label="Popular tools"><a href="#merge">Merge PDF</a><a href="#compress-image">Compress image</a><a href="#invoice">Invoice</a><a href="#qr-code">QR code</a></nav>
+  </div>
 </header>
 <main id="main" tabindex="-1">
-  <noscript><p class="wrap">PDF Bench needs JavaScript, because all the work happens inside your browser.</p></noscript>
+  <noscript><p class="wrap">Bench needs JavaScript, because all the work happens inside your browser.</p></noscript>
 </main>
 <footer class="foot">
   <div class="wrap">
-    <p><strong>Your files never leave your device.</strong> PDF Bench has no server that receives files. Every tool runs in your browser, and it keeps working offline after the first visit.</p>
-    <p>No account, no file-size cap, no daily limit, no watermark. Built with pdf-lib, PDF.js and fflate (open-source libraries).</p>
+    <p>Your files never leave your device. Bench has no server that receives files: every tool runs in your browser.</p>
+    <p>Free, with no account and no watermark. Built with open-source libraries: pdf-lib, PDF.js, fflate, marked, DOMPurify, gifenc, JsBarcode, qrcode-generator and Phosphor Icons.</p>
   </div>
 </footer>
 </body>

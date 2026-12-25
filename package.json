@@ -10,8 +10,14 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "@cantoo/pdf-lib": "^2.11.1",
+    "@phosphor-icons/core": "^2.1.1",
+    "dompurify": "^3.5.2",
     "fflate": "^0.8.4",
-    "pdf-lib": "^1.17.1",
-    "pdfjs-dist": "^6.5.438"
+    "gifenc": "^1.0.3",
+    "jsbarcode": "^3.12.3",
+    "marked": "^18.4.4",
+    "pdfjs-dist": "^6.5.438",
+    "qrcode-generator": "^2.0.4"
   }
 }

@@ -1,7 +1,8 @@
 // Offline cache. Bump VERSION on every release so users get the new files.
-const VERSION = 'pdfbench-v1';
-const FILES = ['./', 'index.html', 'style.css', 'app.js', 'icon.svg', 'manifest.webmanifest',
-  'vendor/pdf-lib.min.js', 'vendor/pdf.min.mjs', 'vendor/pdf.worker.min.mjs', 'vendor/fflate.mjs'];
+const VERSION = 'bench-v3';
+const FILES = ['./', 'index.html', 'style.css', 'app.js', 'more.js', 'extra/images.js', 'extra/media.js', 'extra/data.js', 'icons.js', 'icon.svg', 'manifest.webmanifest',
+  'vendor/pdf-lib.min.js', 'vendor/pdf.min.mjs', 'vendor/pdf.worker.min.mjs', 'vendor/fflate.mjs',
+  'vendor/marked.mjs', 'vendor/purify.mjs', 'vendor/gifenc.mjs', 'vendor/qrcode.mjs', 'vendor/barcode.js'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(VERSION).then((c) => c.addAll(FILES)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== VERSION).map((k) => caches.delete(k)))).then(() => self.clients.claim())); });
 self.addEventListener('fetch', (e) => {

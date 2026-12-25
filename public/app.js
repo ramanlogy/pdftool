@@ -1,10 +1,20 @@
-import * as pdfjs from './vendor/pdf.min.mjs';
 import { zipSync } from './vendor/fflate.mjs';
+import { ICONS } from './icons.js';
+import { moreTools } from './more.js';
+import extraImages from './extra/images.js';
+import extraMedia from './extra/media.js';
+import extraData from './extra/data.js';
 
-pdfjs.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.mjs';
-const L = () => window.PDFLib;
+// The PDF libraries are big, so they load only when a tool needs them (not on the home page).
+let pdfjs, pdfReady;
+const PDF_MAKERS = ['invoice', 'passport-photo'];
+const loadPdf = () => pdfReady ||= Promise.all([
+  import('./vendor/pdf.min.mjs').then((m) => { m.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.mjs'; pdfjs = m; }),
+  new Promise((res, rej) => { const s = document.createElement('script'); s.src = 'vendor/pdf-lib.min.js'; s.onload = res; s.onerror = () => { s.remove(); rej(new Error('load')); }; document.head.append(s); }),
+]).catch((e) => { pdfReady = null; throw e; });
+const L = () => window.PDFLib; // @cantoo/pdf-lib (pdf-lib fork with encryption support)
 
-/* ---------- small helpers ---------- */
+/* ================= helpers ================= */
 const $ = (tag, attrs = {}, ...kids) => {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -17,22 +27,34 @@ const $ = (tag, attrs = {}, ...kids) => {
   for (const k of kids.flat()) if (k != null && k !== false) e.append(k.nodeType ? k : document.createTextNode(k));
   return e;
 };
+const icon = (name, size = 20) => {
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  s.setAttribute('viewBox', '0 0 256 256'); s.setAttribute('width', size); s.setAttribute('height', size);
+  s.setAttribute('fill', 'currentColor'); s.setAttribute('aria-hidden', 'true'); s.classList.add('i');
+  s.innerHTML = ICONS[name] || '';
+  return s;
+};
 const fmtSize = (n) => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(2) + ' MB';
 const baseName = (n) => n.replace(/\.[^.]+$/, '');
-const readBuf = (f) => f.arrayBuffer();
+const canvasBlob = (c, type, q) => new Promise((r) => c.toBlob(r, type, q));
+const blobBytes = async (b) => new Uint8Array(await b.arrayBuffer());
+const MM = 72 / 25.4;
+const SIZES = { a4: [595.28, 841.89], letter: [612, 792], legal: [612, 1008], a3: [841.89, 1190.55], a5: [419.53, 595.28] };
 
+let lastDownload = null;
 function download(bytes, name, type = 'application/pdf') {
   const blob = bytes instanceof Blob ? bytes : new Blob([bytes], { type });
+  lastDownload = { blob, name };
   const url = URL.createObjectURL(blob);
   const a = $('a', { href: url, download: name });
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
+const TYPES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', txt: 'text/plain', pdf: 'application/pdf' };
+const guessType = (n) => TYPES[n.split('.').pop().toLowerCase()] || 'application/octet-stream';
 function downloadMany(files, zipName) {
-  // files: [{name, bytes}]
   if (files.length === 1) return download(files[0].bytes, files[0].name, guessType(files[0].name));
-  const map = {};
-  const used = new Set();
+  const map = {}, used = new Set();
   for (const f of files) {
     let n = f.name, i = 1;
     while (used.has(n)) n = f.name.replace(/(\.[^.]+)$/, `-${i++}$1`);
@@ -40,38 +62,136 @@ function downloadMany(files, zipName) {
   }
   download(zipSync(map), zipName, 'application/zip');
 }
-const guessType = (n) => n.endsWith('.png') ? 'image/png' : n.endsWith('.jpg') ? 'image/jpeg' : n.endsWith('.txt') ? 'text/plain' : 'application/pdf';
 
 function friendly(err) {
-  const m = String(err && (err.message || err)) || 'Unknown error';
-  if (/encrypt|password/i.test(m) || err?.name === 'PasswordException') return 'This PDF is password-protected. Open it in a PDF reader, remove the password, then try again.';
-  if (/Invalid PDF|No PDF header|Failed to parse/i.test(m)) return 'This file does not look like a valid PDF.';
+  const m = String((err && (err.message || err)) || 'Unknown error');
+  if (err?.name === 'PasswordException' || /password/i.test(m)) return m.includes('No password') ? 'This PDF needs its password to open.' : 'This PDF is locked with a password. Use the right password, then try again.';
+  if (err?.name === 'InvalidPDFException' || /Invalid PDF|No PDF header|Failed to parse/i.test(m)) return 'This file is damaged or is not a real PDF. Try the Repair PDF tool.';
   return m;
 }
 
-async function loadLib(buf) {
-  try { return await L().PDFDocument.load(buf, { updateMetadata: false }); }
-  catch (e) {
-    if (/encrypt/i.test(e.message)) throw new Error('password');
-    throw e;
+/* ---------- file sniffing: many "PDFs" from phones are really JPG photos ---------- */
+function sniff(b) {
+  const h = (i, s) => s.split('').every((c, k) => b[i + k] === c.charCodeAt(0));
+  for (let i = 0; i < Math.min(1024, b.length - 4); i++) if (b[i] === 0x25 && h(i, '%PDF')) return 'pdf';
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'jpeg';
+  if (b[0] === 0x89 && h(1, 'PNG')) return 'png';
+  if (h(0, 'RIFF') && h(8, 'WEBP')) return 'webp';
+  if (h(0, 'GIF8')) return 'gif';
+  if (h(0, 'BM')) return 'bmp';
+  return null;
+}
+async function asPdf(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const kind = sniff(bytes);
+  if (kind === 'pdf') return { bytes };
+  if (kind) {
+    const out = await imagesToPdfBytes([new Blob([bytes], { type: 'image/' + kind })], { size: 'a4', orient: 'auto', margin: 20 });
+    return { bytes: out, note: `"${file.name}" is really a ${kind.toUpperCase()} photo, so it was turned into a PDF page.` };
+  }
+  throw new Error(`"${file.name}" is not a PDF or a photo.`);
+}
+
+/* ---------- opening PDFs (with password support) ---------- */
+function askPassword(host, fileName, wrong) {
+  return new Promise((resolve) => {
+    const input = $('input', { type: 'password', autocomplete: 'off', 'aria-label': 'Password' });
+    const box = $('form', { class: 'pw card', onsubmit: (e) => { e.preventDefault(); box.remove(); resolve(input.value); } },
+      $('div', { class: 'pw-h' }, icon('lock', 22), $('strong', {}, wrong ? 'Wrong password. Try again.' : `"${fileName}" is locked`)),
+      $('p', { class: 'hint' }, 'Type its password to open it. The password stays on this device.'),
+      $('div', { class: 'row' }, input, $('button', { class: 'btn', type: 'submit' }, 'Open'), $('button', { class: 'btn ghost', type: 'button', onclick: () => { box.remove(); resolve(null); } }, 'Cancel')));
+    host.append(box); input.focus();
+  });
+}
+async function openPdf(file, askHost) {
+  const { bytes, note } = await asPdf(file);
+  let password;
+  for (;;) {
+    try {
+      const pdf = await pdfjs.getDocument({ data: bytes.slice(), password, isEvalSupported: false }).promise;
+      return { file, bytes, pdf, password, note, name: baseName(file.name) };
+    } catch (e) {
+      if (e?.name !== 'PasswordException') throw e;
+      password = await askPassword(askHost, file.name, password != null);
+      if (password == null) throw new Error('No password given.');
+    }
   }
 }
-const loadJs = (buf) => pdfjs.getDocument({ data: new Uint8Array(buf.slice(0)), isEvalSupported: false }).promise;
+async function loadLib(ctx) {
+  const P = L().PDFDocument;
+  try { return await P.load(ctx.bytes, { updateMetadata: false }); }
+  catch (e) { if (!/encrypt/i.test(e.message)) throw e; }
+  // restricted PDFs (no open password) decrypt with an empty password
+  const doc = await P.load(ctx.bytes, { updateMetadata: false, password: ctx.password ?? '' });
+  // the library leaves the old encryption record in the file; remove it or the saved copy still looks locked
+  const N = L().PDFName;
+  for (const [ref, obj] of doc.context.enumerateIndirectObjects()) {
+    if (obj instanceof L().PDFDict && obj.get(N.of('Filter')) === N.of('Standard') && obj.has(N.of('O')) && obj.has(N.of('U'))) doc.context.delete(ref);
+  }
+  return doc;
+}
 
 async function renderPage(pdf, n, { width, scale } = {}) {
   const page = await pdf.getPage(n);
   const base = page.getViewport({ scale: 1 });
-  const s = scale || (width / base.width);
-  const vp = page.getViewport({ scale: s });
+  const vp = page.getViewport({ scale: scale || width / base.width });
   const canvas = $('canvas');
   canvas.width = Math.ceil(vp.width); canvas.height = Math.ceil(vp.height);
   const ctx = canvas.getContext('2d');
   ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
   await page.render({ canvas, viewport: vp }).promise;
-  return { canvas, vp, page };
+  return { canvas, vp, page, base };
 }
-const canvasBlob = (c, type, q) => new Promise((r) => c.toBlob(r, type, q));
-const blobBytes = async (b) => new Uint8Array(await b.arrayBuffer());
+
+/** Turn pages into pictures (compress, grayscale, repair). */
+async function rasterize(pdf, { dpi = 150, q = 0.8, gray = false, say = () => {} }) {
+  const doc = await L().PDFDocument.create();
+  for (let i = 1; i <= pdf.numPages; i++) {
+    say(`Page ${i} of ${pdf.numPages}…`);
+    const { canvas, base } = await renderPage(pdf, i, { scale: dpi / 72 });
+    if (gray) toGray(canvas);
+    const jpg = await doc.embedJpg(await blobBytes(await canvasBlob(canvas, 'image/jpeg', q)));
+    doc.addPage([base.width, base.height]).drawImage(jpg, { x: 0, y: 0, width: base.width, height: base.height });
+    canvas.width = canvas.height = 0;
+  }
+  return doc;
+}
+function toGray(canvas, contrast = 1) {
+  const ctx = canvas.getContext('2d');
+  const d = ctx.getImageData(0, 0, canvas.width, canvas.height); const a = d.data;
+  for (let j = 0; j < a.length; j += 4) {
+    let y = a[j] * 0.299 + a[j + 1] * 0.587 + a[j + 2] * 0.114;
+    if (contrast !== 1) y = Math.max(0, Math.min(255, (y - 128) * contrast + 140));
+    a[j] = a[j + 1] = a[j + 2] = y;
+  }
+  ctx.putImageData(d, 0, 0);
+}
+
+async function imagesToPdfBytes(blobs, { size = 'a4', orient = 'auto', margin = 20, scan = false, say = () => {} }) {
+  const doc = await L().PDFDocument.create();
+  for (const [i, b] of blobs.entries()) {
+    say(`Adding image ${i + 1} of ${blobs.length}…`);
+    const bmp = await createImageBitmap(b); // applies the photo's own rotation
+    const c = $('canvas'); c.width = bmp.width; c.height = bmp.height;
+    const ctx = c.getContext('2d');
+    const png = b.type === 'image/png' && !scan;
+    if (!png) { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height); }
+    ctx.drawImage(bmp, 0, 0); bmp.close();
+    if (scan) toGray(c, 1.35);
+    const img = png ? await doc.embedPng(await blobBytes(await canvasBlob(c, 'image/png'))) : await doc.embedJpg(await blobBytes(await canvasBlob(c, 'image/jpeg', 0.9)));
+    c.width = c.height = 0;
+    let pw, ph;
+    if (size === 'fit') { pw = img.width * 0.75 + 2 * margin; ph = img.height * 0.75 + 2 * margin; }
+    else {
+      [pw, ph] = SIZES[size];
+      if (orient === 'landscape' || (orient === 'auto' && img.width > img.height)) [pw, ph] = [ph, pw];
+    }
+    const k = Math.min((pw - 2 * margin) / img.width, (ph - 2 * margin) / img.height);
+    const w = img.width * k, h = img.height * k;
+    doc.addPage([pw, ph]).drawImage(img, { x: (pw - w) / 2, y: (ph - h) / 2, width: w, height: h });
+  }
+  return doc.save();
+}
 
 /** Parse "1-3, 5, 8-" into groups of 0-based page indexes. */
 function parseRanges(str, max) {
@@ -91,14 +211,18 @@ function parseRanges(str, max) {
   if (!groups.length) throw new Error('Type at least one page or range.');
   return groups;
 }
-
 function hexRgb(hex) {
   const n = parseInt(hex.slice(1), 16);
   return L().rgb(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255);
 }
-
-/** Text that the built-in Helvetica can't encode (any non-Latin script) is drawn as an image instead. */
-function canEncode(font, text) { try { font.encodeText(text); return true; } catch { return false; } }
+/** The library silently draws "?" for letters a font lacks, so compare with the font's own list instead of waiting for an error. */
+const fontSets = new WeakMap();
+function canEncode(font, text) {
+  if (!fontSets.has(font)) fontSets.set(font, new Set(font.getCharacterSet()));
+  const set = fontSets.get(font);
+  return [...text].every((c) => c === '\n' || c === '\r' || c === '\t' || set.has(c.codePointAt(0)));
+}
+/** Text that the built-in fonts can't encode (non-Latin scripts) is drawn as an image instead. */
 async function textPng(text, sizePt, color, family = 'Helvetica, Arial, sans-serif', weight = '') {
   const k = 4, c = $('canvas'), ctx = c.getContext('2d');
   const font = `${weight} ${sizePt * k}px ${family}`;
@@ -112,24 +236,7 @@ async function textPng(text, sizePt, color, family = 'Helvetica, Arial, sans-ser
   return { bytes: await blobBytes(await canvasBlob(c, 'image/png')), w: c.width / k, h: c.height / k };
 }
 
-/* ---------- shared UI pieces ---------- */
-function dropzone({ accept, multiple, onFiles, title, small }) {
-  const input = $('input', { type: 'file', accept, multiple: multiple || null });
-  const zone = $('label', { class: 'drop' + (small ? ' small' : '') },
-    input,
-    $('strong', {}, title || (multiple ? 'Choose files or drop them here' : 'Choose a file or drop it here')),
-    small ? null : $('span', {}, 'Files stay on your device. Nothing is uploaded.'));
-  const take = (list) => {
-    const ok = [...list].filter((f) => accepts(f, accept));
-    if (ok.length) onFiles(multiple ? ok : [ok[0]]);
-    else if (list.length) alert('That file type is not supported by this tool.');
-  };
-  input.addEventListener('change', () => { take(input.files); input.value = ''; });
-  zone.addEventListener('dragover', (e) => { e.preventDefault(); zone.classList.add('over'); });
-  zone.addEventListener('dragleave', () => zone.classList.remove('over'));
-  zone.addEventListener('drop', (e) => { e.preventDefault(); zone.classList.remove('over'); take(e.dataTransfer.files); });
-  return zone;
-}
+/* ================= shared UI ================= */
 function accepts(f, accept) {
   if (!accept) return true;
   return accept.split(',').some((a) => {
@@ -139,44 +246,112 @@ function accepts(f, accept) {
     return f.type === a;
   });
 }
+function dropzone({ accept, multiple, onFiles, label, capture }) {
+  const input = $('input', { type: 'file', accept, multiple: multiple || null, capture: capture || null, class: 'vh', tabindex: '-1' });
+  const btn = $('button', { class: 'btn big', type: 'button', onclick: () => input.click() }, icon(capture ? 'camera' : 'upload-simple', 20), label);
+  const zone = $('div', { class: 'drop' }, input, btn, $('p', {}, capture ? 'On a phone this opens the camera.' : 'or drop files here'));
+  const take = (list) => {
+    const arr = [...list];
+    // PDF tools also take photos (some "PDFs" are photos in disguise)
+    const ok = arr.filter((f) => accepts(f, accept) || (accept.includes('pdf') && (f.type.startsWith('image/') || f.type === '')));
+    if (ok.length) onFiles(multiple ? ok : [ok[0]]);
+    else if (arr.length) alert('That file type does not work with this tool.');
+  };
+  input.addEventListener('change', () => { take(input.files); input.value = ''; });
+  zone.addEventListener('dragover', (e) => { e.preventDefault(); zone.classList.add('over'); });
+  zone.addEventListener('dragleave', () => zone.classList.remove('over'));
+  zone.addEventListener('drop', (e) => { e.preventDefault(); zone.classList.remove('over'); take(e.dataTransfer.files); });
+  zone.pick = () => input.click();
+  return zone;
+}
 function statusBox() {
   const el = $('div', { class: 'status', role: 'status', 'aria-live': 'polite' });
-  el.set = (kind, msg) => { el.className = 'status show ' + kind; el.textContent = msg; };
-  el.clear = () => { el.className = 'status'; el.textContent = ''; };
+  el.set = (kind, msg, extra) => { el.className = 'status show ' + kind; el.replaceChildren(icon(kind === 'ok' ? 'check' : kind === 'err' ? 'x' : 'arrow-clockwise', 18), $('span', {}, msg), extra || ''); };
+  el.clear = () => { el.className = 'status'; el.replaceChildren(); };
   return el;
 }
 async function run(btn, status, fn) {
-  const label = btn.textContent;
-  btn.disabled = true; btn.textContent = 'Working…';
-  status.set('info', 'Working… large files can take a little while.');
+  const label = [...btn.childNodes];
+  btn.disabled = true; btn.replaceChildren($('span', { class: 'spin', 'aria-hidden': 'true' }), 'Working…');
+  status.set('info', 'Working… big files can take a little while.');
+  const before = lastDownload;
   try {
     const msg = await fn((m) => status.set('info', m));
-    status.set('ok', msg || 'Done. Your download has started.');
+    const again = lastDownload && lastDownload !== before ? lastDownload : null;
+    status.set('ok', msg || 'Done. Your download has started.', again ? $('button', { class: 'btn ghost sm', onclick: () => download(again.blob, again.name) }, icon('download-simple', 16), 'Download again') : null);
   } catch (e) {
     console.error(e);
     status.set('err', friendly(e));
-  } finally { btn.disabled = false; btn.textContent = label; }
+  } finally { btn.disabled = false; btn.replaceChildren(...label); }
 }
-const field = (label, input, cls = 'f') => $('label', { class: cls }, label, input);
+const field = (label, input, cls = 'f') => $('label', { class: cls }, $('span', {}, label), input);
 function sel(opts, value) {
   const s = $('select');
   for (const [v, t] of opts) s.append($('option', { value: v, selected: String(v) === String(value) || null }, t));
   return s;
 }
-const num = (value, min, max, step = 1) => $('input', { type: 'number', value, min, max, step });
+const num = (value, min, max, step = 1) => $('input', { type: 'number', value, min, max, step, inputmode: 'decimal' });
 const txt = (value = '', ph = '') => $('input', { type: 'text', value, placeholder: ph });
+const check = (label, on) => { const c = $('input', { type: 'checkbox', checked: on || null }); const l = $('label', { class: 'c' }, c, $('span', {}, label)); l.input = c; return l; };
+const actionBtn = (label, ic, onclick) => $('button', { class: 'btn wide', onclick }, ic ? icon(ic, 20) : null, label);
+const group = (...kids) => $('div', { class: 'grp' }, ...kids);
 
-/** Reorderable file list (merge, images to PDF). */
+function workspace(holder) {
+  const main = $('div', { class: 'ws-main' });
+  const side = $('aside', { class: 'ws-side' });
+  holder.append($('div', { class: 'ws' }, main, side));
+  return { main, side };
+}
+
+async function previewPages(main, pdf, max = 6) {
+  const strip = $('div', { class: 'strip' });
+  main.append(strip);
+  const n = Math.min(max, pdf.numPages);
+  for (let i = 1; i <= n; i++) {
+    const { canvas } = await renderPage(pdf, i, { width: 200 });
+    strip.append($('figure', {}, canvas, $('figcaption', {}, `${i}`)));
+  }
+  if (pdf.numPages > max) strip.append($('div', { class: 'more' }, `+${pdf.numPages - max} more`));
+}
+
+/** Single-PDF tools: pick a file, then a workspace with the tool's options on the side. */
+function singlePdf(body, build, { preview = true } = {}) {
+  const holder = $('div');
+  const zone = dropzone({ accept: 'application/pdf,.pdf', label: 'Select PDF file', onFiles: ([f]) => open(f) });
+  body.append(zone, holder);
+  async function open(file) {
+    holder.replaceChildren($('p', { class: 'hint center' }, `Opening ${file.name}…`));
+    zone.style.display = 'none';
+    try {
+      const ctx = await openPdf(file, holder);
+      holder.replaceChildren();
+      const ws = workspace(holder);
+      ws.main.append($('div', { class: 'filebar' }, icon('file-pdf', 22),
+        $('div', { class: 'fn' }, $('strong', {}, file.name), $('span', {}, `${ctx.pdf.numPages} page${ctx.pdf.numPages > 1 ? 's' : ''} · ${fmtSize(ctx.bytes.length)}`)),
+        $('button', { class: 'btn ghost sm', onclick: () => { holder.replaceChildren(); zone.style.display = ''; zone.pick(); } }, 'Change file')));
+      if (ctx.note) ws.main.append($('div', { class: 'status show info' }, icon('image', 18), $('span', {}, ctx.note)));
+      Object.assign(ctx, ws);
+      await build(ctx);
+      if (preview) await previewPages(ws.main, ctx.pdf);
+    } catch (e) {
+      console.error(e);
+      zone.style.display = '';
+      holder.replaceChildren($('div', { class: 'status show err' }, icon('x', 18), $('span', {}, friendly(e))));
+    }
+  }
+}
+
+/** Reorderable list of files (merge, images to PDF). */
 function fileList(files, onChange, thumbs) {
   const ul = $('ul', { class: 'files' });
   const draw = () => {
     ul.replaceChildren(...files.map((f, i) => $('li', {},
-      thumbs ? $('img', { src: f.url, alt: '' }) : null,
-      $('span', { class: 'nm', title: f.file.name }, `${i + 1}. ${f.file.name}`),
+      thumbs ? $('img', { src: f.url, alt: '' }) : $('span', { class: 'fi' }, icon(f.file.type.startsWith('image/') ? 'image' : /\.pdf$/i.test(f.file.name) ? 'file-pdf' : 'package', 20)),
+      $('span', { class: 'nm', title: f.file.name }, f.file.name),
       $('span', { class: 'sz' }, fmtSize(f.file.size)),
-      $('button', { class: 'ib', title: 'Move up', 'aria-label': 'Move up', disabled: i === 0 || null, onclick: () => { [files[i - 1], files[i]] = [files[i], files[i - 1]]; draw(); } }, '↑'),
-      $('button', { class: 'ib', title: 'Move down', 'aria-label': 'Move down', disabled: i === files.length - 1 || null, onclick: () => { [files[i + 1], files[i]] = [files[i], files[i + 1]]; draw(); } }, '↓'),
-      $('button', { class: 'ib', title: 'Remove', 'aria-label': 'Remove', onclick: () => { files.splice(i, 1); draw(); } }, '✕'))));
+      $('button', { class: 'ib', title: 'Move up', 'aria-label': `Move ${f.file.name} up`, disabled: i === 0 || null, onclick: () => { [files[i - 1], files[i]] = [files[i], files[i - 1]]; draw(); } }, icon('arrow-up', 16)),
+      $('button', { class: 'ib', title: 'Move down', 'aria-label': `Move ${f.file.name} down`, disabled: i === files.length - 1 || null, onclick: () => { [files[i + 1], files[i]] = [files[i], files[i + 1]]; draw(); } }, icon('arrow-down', 16)),
+      $('button', { class: 'ib', title: 'Remove', 'aria-label': `Remove ${f.file.name}`, onclick: () => { files.splice(i, 1); draw(); } }, icon('x', 16)))));
     onChange();
   };
   draw();
@@ -184,121 +359,152 @@ function fileList(files, onChange, thumbs) {
   return ul;
 }
 
-/** Single-PDF tools share this: drop zone, then the tool's own panel once a file is chosen. */
-function singlePdf(body, build) {
-  const holder = $('div');
-  const pick = dropzone({
-    accept: 'application/pdf,.pdf',
-    onFiles: async ([file]) => {
-      holder.replaceChildren($('p', { class: 'hint' }, 'Opening ' + file.name + '…'));
-      try {
-        const buf = await readBuf(file);
-        const pdf = await loadJs(buf);
-        holder.replaceChildren(
-          $('div', { class: 'panel' }, $('div', { class: 'row' },
-            $('strong', { style: 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis' }, file.name),
-            $('span', { class: 'hint', style: 'margin:0' }, `${pdf.numPages} page${pdf.numPages > 1 ? 's' : ''} · ${fmtSize(file.size)}`))));
-        await build(holder, { file, buf, pdf, name: baseName(file.name) });
-      } catch (e) {
-        console.error(e);
-        holder.replaceChildren($('div', { class: 'status show err' }, friendly(e)));
-      }
-    },
-  });
-  body.append(pick, holder);
-}
-
-/* ---------- tools ---------- */
+/* ================= tools ================= */
+const CATS = [['all', 'All'], ['pdf', 'PDF'], ['image', 'Image'], ['media', 'Audio and video'], ['text', 'Text'], ['business', 'Business'], ['files', 'Files'], ['calc', 'Calculators'], ['dev', 'Developer']];
+const PDF_GROUPS = [['organize', 'Organize'], ['optimize', 'Optimize'], ['convert', 'Convert'], ['edit', 'Edit'], ['security', 'Security']];
+/** Shown first in the PDF section of the All tab. */
+const PDF_TOP = ['merge', 'compress', 'edit', 'sign', 'images-to-pdf', 'split', 'unlock', 'organize'];
+/** Clean-up jobs (recorders, timers, voices) that run when the visitor leaves a tool. */
+const leaving = [];
+const onLeave = (fn) => leaving.push(fn);
 const TOOLS = [
-  { id: 'merge', ic: '🧩', title: 'Merge PDFs', desc: 'Join several PDFs into one, in the order you choose.', run: merge },
-  { id: 'split', ic: '✂️', title: 'Split PDF', desc: 'Cut a PDF into single pages or into page ranges.', run: split },
-  { id: 'organize', ic: '🗂️', title: 'Organize pages', desc: 'Reorder, rotate and delete pages by dragging thumbnails.', run: organize },
-  { id: 'compress', ic: '🗜️', title: 'Compress PDF', desc: 'Make scanned and image-heavy PDFs smaller.', run: compress },
-  { id: 'sign', ic: '✍️', title: 'Sign & fill', desc: 'Draw or type a signature, add text, dates and ticks.', run: sign },
-  { id: 'images-to-pdf', ic: '🖼️', title: 'Images to PDF', desc: 'Turn JPG, PNG or WebP photos into one PDF.', run: imagesToPdf },
-  { id: 'pdf-to-images', ic: '📸', title: 'PDF to images', desc: 'Save every page as a PNG or JPG picture.', run: pdfToImages },
-  { id: 'page-numbers', ic: '🔢', title: 'Page numbers', desc: 'Add page numbers in the position and style you want.', run: pageNumbers },
-  { id: 'watermark', ic: '💧', title: 'Watermark', desc: 'Stamp text like DRAFT or CONFIDENTIAL on every page.', run: watermark },
-  { id: 'rotate', ic: '🔄', title: 'Rotate PDF', desc: 'Turn all pages, or only some pages, the right way up.', run: rotate },
-  { id: 'remove-pages', ic: '🗑️', title: 'Remove pages', desc: 'Delete the pages you list and keep the rest.', run: removePages },
-  { id: 'pdf-to-text', ic: '📝', title: 'PDF to text', desc: 'Copy out all the text of a PDF as a .txt file.', run: pdfToText },
-  { id: 'metadata', ic: '🏷️', title: 'Edit properties', desc: 'Change or wipe the title, author and other hidden details.', run: metadata },
-];
+  { id: 'merge', cat: 'organize', ic: 'files', title: 'Merge PDF', desc: 'Join PDFs and photos into one file, in the order you want.', run: merge },
+  { id: 'split', cat: 'organize', ic: 'scissors', title: 'Split PDF', desc: 'Cut a PDF into single pages or page ranges.', run: split },
+  { id: 'extract-pages', cat: 'organize', ic: 'export', title: 'Extract pages', desc: 'Pull the pages you pick into a new PDF.', run: extractPages },
+  { id: 'organize', cat: 'organize', ic: 'squares-four', title: 'Organize PDF', desc: 'Drag pages to reorder, rotate or delete them.', run: organize },
+  { id: 'remove-pages', cat: 'organize', ic: 'trash', title: 'Remove pages', desc: 'Delete the pages you list and keep the rest.', run: removePages },
+  { id: 'rotate', cat: 'organize', ic: 'arrow-clockwise', title: 'Rotate PDF', desc: 'Turn all pages, or only some, the right way up.', run: rotate },
+  { id: 'pages-per-sheet', cat: 'organize', ic: 'grid-four', title: 'Pages per sheet', desc: 'Print 2 or 4 pages on one sheet to save paper.', run: nUp },
+  { id: 'compress', cat: 'optimize', ic: 'arrows-in', title: 'Compress PDF', desc: 'Make scanned and photo-heavy PDFs much smaller.', run: compress },
+  { id: 'grayscale', cat: 'optimize', ic: 'circle-half', title: 'Grayscale PDF', desc: 'Turn a colour PDF black and white for cheaper printing.', run: grayscale },
+  { id: 'repair', cat: 'optimize', ic: 'wrench', title: 'Repair PDF', desc: 'Rescue a damaged PDF that will not open.', run: repair },
+  { id: 'images-to-pdf', cat: 'convert', ic: 'image', title: 'JPG to PDF', desc: 'Turn JPG, PNG or WebP photos into one PDF.', run: (b) => imagesToPdf(b, false) },
+  { id: 'scan-to-pdf', cat: 'convert', ic: 'camera', title: 'Scan to PDF', desc: 'Photograph paper documents and get a clean PDF.', run: (b) => imagesToPdf(b, true) },
+  { id: 'text-to-pdf', cat: 'convert', ic: 'text-aa', title: 'Text to PDF', desc: 'Paste or type text and save it as a neat PDF.', run: textToPdf },
+  { id: 'pdf-to-images', cat: 'convert', ic: 'images', title: 'PDF to JPG', desc: 'Save every page as a JPG or PNG picture.', run: pdfToImages },
+  { id: 'pdf-to-text', cat: 'convert', ic: 'text-align-left', title: 'PDF to text', desc: 'Copy out all the text of a PDF as a .txt file.', run: pdfToText },
+  { id: 'edit', cat: 'edit', ic: 'pencil-simple', title: 'Edit PDF', desc: 'Add text, pictures, highlights and white-out.', run: (b) => editor(b, 'edit') },
+  { id: 'sign', cat: 'edit', ic: 'signature', title: 'Sign PDF', desc: 'Draw or type your signature, add dates and ticks.', run: (b) => editor(b, 'sign') },
+  { id: 'fill-forms', cat: 'edit', ic: 'textbox', title: 'Fill PDF forms', desc: 'Type into the form fields a PDF already has.', run: fillForms },
+  { id: 'page-numbers', cat: 'edit', ic: 'list-numbers', title: 'Page numbers', desc: 'Number pages in the place and style you want.', run: pageNumbers },
+  { id: 'watermark', cat: 'edit', ic: 'drop', title: 'Watermark', desc: 'Stamp text like DRAFT or CONFIDENTIAL on pages.', run: watermark },
+  { id: 'crop', cat: 'edit', ic: 'crop', title: 'Crop PDF', desc: 'Trim the edges of pages to cut out margins.', run: crop },
+  { id: 'resize', cat: 'edit', ic: 'arrows-out', title: 'Resize pages', desc: 'Fit every page to A4, Letter or another size.', run: resize },
+  { id: 'flatten', cat: 'edit', ic: 'stack-simple', title: 'Flatten PDF', desc: 'Lock filled form fields so they can no longer change.', run: flatten },
+  { id: 'metadata', cat: 'edit', ic: 'tag', title: 'Edit properties', desc: 'Change or wipe the title, author and hidden details.', run: metadata },
+  { id: 'protect', cat: 'security', ic: 'lock', title: 'Protect PDF', desc: 'Lock a PDF with a password before you share it.', run: protect },
+  { id: 'unlock', cat: 'security', ic: 'lock-open', title: 'Unlock PDF', desc: 'Remove the password from a PDF you can open.', run: unlock },
+  { id: 'redact', cat: 'security', ic: 'eye-slash', title: 'Redact PDF', desc: 'Black out private details for good, not just on top.', run: (b) => editor(b, 'redact') },
+].map((t) => ({ ...t, group: t.cat, cat: 'pdf', tags: 'pdf' }));
+const KIT = { $, icon, dropzone, statusBox, run, field, sel, num, txt, check, actionBtn, group, workspace, download, downloadMany, fmtSize, baseName, canvasBlob, blobBytes, fileList, textPng, canEncode, L, SIZES, onLeave };
+TOOLS.push(...moreTools(KIT), ...extraImages(KIT), ...extraMedia(KIT), ...extraData(KIT));
 
-/* Merge */
+/* ---------- Organize ---------- */
 function merge(body) {
   const files = [];
   const status = statusBox();
-  const btn = $('button', { class: 'btn', onclick: () => run(btn, status, async (say) => {
-    if (files.length < 2) throw new Error('Add at least two PDFs.');
+  const ask = $('div');
+  const ws = $('div', { style: 'display:none' });
+  const btn = actionBtn('Merge PDF', 'files', () => run(btn, status, async (say) => {
+    if (files.length < 2) throw new Error('Add at least two files.');
     const out = await L().PDFDocument.create();
+    const notes = [];
     for (const [i, f] of files.entries()) {
       say(`Adding ${i + 1} of ${files.length}: ${f.file.name}`);
-      let src;
-      try { src = await loadLib(await readBuf(f.file)); }
+      let ctx;
+      try { ctx = await openPdf(f.file, ask); }
       catch (e) { throw new Error(`${f.file.name}: ${friendly(e)}`); }
+      if (ctx.note) notes.push(ctx.note);
+      const src = await loadLib(ctx);
       (await out.copyPages(src, src.getPageIndices())).forEach((p) => out.addPage(p));
+      await ctx.pdf.loadingTask?.destroy();
     }
     const bytes = await out.save();
     download(bytes, 'merged.pdf');
-    return `Done: ${out.getPageCount()} pages, ${fmtSize(bytes.length)}. Your download has started.`;
-  }) }, 'Merge PDFs');
-  const panel = $('div', { class: 'panel', style: 'display:none' });
-  const list = fileList(files, () => { panel.style.display = files.length ? '' : 'none'; });
-  panel.append(list, $('div', { class: 'row', style: 'margin-top:14px' }, btn), status);
-  body.append(dropzone({ accept: 'application/pdf,.pdf', multiple: true, onFiles: (fs) => { files.push(...fs.map((file) => ({ file }))); list.redraw(); } }), panel);
+    return `Done: ${out.getPageCount()} pages, ${fmtSize(bytes.length)}.` + (notes.length ? ` ${notes.length} file${notes.length > 1 ? 's were' : ' was'} really a photo and became a page.` : '');
+  }));
+  const count = $('strong');
+  const addFiles = (fs) => { files.push(...fs.map((file) => ({ file }))); list.redraw(); };
+  const zone = dropzone({ accept: 'application/pdf,.pdf,image/*', multiple: true, label: 'Select PDF files', onFiles: addFiles });
+  const list = fileList(files, () => { ws.style.display = files.length ? '' : 'none'; zone.style.display = files.length ? 'none' : ''; count.textContent = `${files.length} file${files.length === 1 ? '' : 's'}`; });
+  const add = dropzone({ accept: 'application/pdf,.pdf,image/*', multiple: true, label: 'Add more files', onFiles: addFiles });
+  add.classList.add('slim');
+  const holder = $('div');
+  ws.append(holder);
+  const w = workspace(holder);
+  w.main.append($('div', { class: 'card' }, $('div', { class: 'card-h' }, count, $('span', { class: 'hint' }, 'Use the arrows to set the order')), list), add, ask);
+  w.side.append(group($('p', { class: 'hint' }, 'Photos, and phone "PDFs" that are really photos, become A4 pages automatically.')), btn, status);
+  body.append(zone, ws);
 }
 
-/* Split */
 function split(body) {
-  singlePdf(body, (holder, { buf, pdf, name }) => {
-    const mode = sel([['each', 'Every page as its own PDF'], ['ranges', 'Each range as its own PDF'], ['extract', 'Pull chosen pages into one PDF']], 'each');
+  singlePdf(body, ({ side, pdf, name, ...ctx }) => {
+    const mode = sel([['each', 'Every page as its own PDF'], ['ranges', 'Each range as its own PDF'], ['every', 'Every N pages']], 'each');
     const ranges = txt('', `e.g. 1-3, 5, 8-${pdf.numPages}`);
-    const rf = field('Pages', ranges, 'f grow'); rf.style.display = 'none';
-    mode.addEventListener('change', () => { rf.style.display = mode.value === 'each' ? 'none' : ''; });
+    const every = num(2, 1, pdf.numPages);
+    const rf = field('Ranges', ranges); const ef = field('Pages per file', every);
+    const sync = () => { rf.style.display = mode.value === 'ranges' ? '' : 'none'; ef.style.display = mode.value === 'every' ? '' : 'none'; };
+    mode.addEventListener('change', sync); sync();
     const status = statusBox();
-    const btn = $('button', { class: 'btn', onclick: () => run(btn, status, async (say) => {
+    const btn = actionBtn('Split PDF', 'scissors', () => run(btn, status, async (say) => {
       const n = pdf.numPages;
-      let groups = mode.value === 'each' ? [...Array(n).keys()].map((i) => [i]) : parseRanges(ranges.value, n);
-      if (mode.value === 'extract') groups = [groups.flat()];
-      const src = await loadLib(buf);
+      let groups;
+      if (mode.value === 'each') groups = [...Array(n).keys()].map((i) => [i]);
+      else if (mode.value === 'ranges') groups = parseRanges(ranges.value, n);
+      else { const k = Math.max(1, +every.value | 0); groups = []; for (let i = 0; i < n; i += k) groups.push([...Array(Math.min(k, n - i)).keys()].map((j) => i + j)); }
+      const src = await loadLib(ctx);
       const outs = [];
       for (const [gi, g] of groups.entries()) {
         say(`Making file ${gi + 1} of ${groups.length}…`);
         const doc = await L().PDFDocument.create();
         (await doc.copyPages(src, g)).forEach((p) => doc.addPage(p));
         const label = g.length === 1 ? `page-${g[0] + 1}` : `pages-${g[0] + 1}-${g[g.length - 1] + 1}`;
-        outs.push({ name: `${name}-${mode.value === 'extract' ? 'extract' : label}.pdf`, bytes: await doc.save() });
+        outs.push({ name: `${name}-${label}.pdf`, bytes: await doc.save() });
       }
       downloadMany(outs, `${name}-split.zip`);
-      return `Done: ${outs.length} file${outs.length > 1 ? 's' : ''}${outs.length > 1 ? ' in one .zip' : ''}. Your download has started.`;
-    }) }, 'Split PDF');
-    holder.append($('div', { class: 'panel' }, $('div', { class: 'row' }, field('How to split', mode), rf), $('div', { class: 'row' }, btn), status));
+      return `Done: ${outs.length} file${outs.length > 1 ? 's in one .zip' : ''}.`;
+    }));
+    side.append(group(field('Split mode', mode), rf, ef), btn, status);
   });
 }
 
-/* Organize */
+function extractPages(body) {
+  singlePdf(body, ({ side, pdf, name, ...ctx }) => {
+    const ranges = txt('', `e.g. 1-2, 5`);
+    const status = statusBox();
+    const btn = actionBtn('Extract pages', 'export', () => run(btn, status, async () => {
+      const g = parseRanges(ranges.value, pdf.numPages).flat();
+      const src = await loadLib(ctx);
+      const doc = await L().PDFDocument.create();
+      (await doc.copyPages(src, g)).forEach((p) => doc.addPage(p));
+      download(await doc.save(), `${name}-extract.pdf`);
+      return `Done: ${g.length} page${g.length > 1 ? 's' : ''} in the new PDF.`;
+    }));
+    side.append(group(field('Pages to keep', ranges), $('p', { class: 'hint' }, 'Pages come out in the order you type them.')), btn, status);
+  });
+}
+
 function organize(body) {
-  singlePdf(body, async (holder, { buf, pdf, name }) => {
-    const pages = [...Array(pdf.numPages).keys()].map((i) => ({ src: i, rot: 0 }));
+  singlePdf(body, async ({ main, side, pdf, name, ...ctx }) => {
+    const fresh = () => [...Array(pdf.numPages).keys()].map((i) => ({ src: i, rot: 0 }));
+    const pages = fresh();
     const grid = $('div', { class: 'thumbs' });
     const status = statusBox();
     const canvases = [];
+    const count = $('p', { class: 'hint' });
     let dragFrom = null;
     const draw = () => {
       grid.replaceChildren(...pages.map((p, i) => {
         const c = canvases[p.src];
-        const holderIm = $('div', { class: 'im' }, c);
         c.style.transform = `rotate(${p.rot}deg)`;
         const card = $('div', { class: 'th', draggable: 'true' },
-          holderIm,
-          $('span', { class: 'no' }, `Page ${p.src + 1}`),
+          $('div', { class: 'im' }, c),
+          $('span', { class: 'no' }, `${p.src + 1}`),
           $('div', { class: 'bar' },
-            $('button', { class: 'ib', title: 'Move earlier', 'aria-label': 'Move earlier', disabled: i === 0 || null, onclick: () => { [pages[i - 1], pages[i]] = [pages[i], pages[i - 1]]; draw(); } }, '←'),
-            $('button', { class: 'ib', title: 'Rotate left', 'aria-label': 'Rotate left', onclick: () => { p.rot = (p.rot + 270) % 360; draw(); } }, '⟲'),
-            $('button', { class: 'ib', title: 'Rotate right', 'aria-label': 'Rotate right', onclick: () => { p.rot = (p.rot + 90) % 360; draw(); } }, '⟳'),
-            $('button', { class: 'ib', title: 'Delete page', 'aria-label': 'Delete page', onclick: () => { pages.splice(i, 1); draw(); } }, '✕'),
-            $('button', { class: 'ib', title: 'Move later', 'aria-label': 'Move later', disabled: i === pages.length - 1 || null, onclick: () => { [pages[i + 1], pages[i]] = [pages[i], pages[i + 1]]; draw(); } }, '→')));
+            $('button', { class: 'ib', title: 'Move earlier', 'aria-label': `Move page ${p.src + 1} earlier`, disabled: i === 0 || null, onclick: () => { [pages[i - 1], pages[i]] = [pages[i], pages[i - 1]]; draw(); } }, icon('caret-left', 16)),
+            $('button', { class: 'ib', title: 'Rotate', 'aria-label': `Rotate page ${p.src + 1}`, onclick: () => { p.rot = (p.rot + 90) % 360; draw(); } }, icon('arrow-clockwise', 16)),
+            $('button', { class: 'ib', title: 'Delete', 'aria-label': `Delete page ${p.src + 1}`, onclick: () => { pages.splice(i, 1); draw(); } }, icon('trash', 16)),
+            $('button', { class: 'ib', title: 'Move later', 'aria-label': `Move page ${p.src + 1} later`, disabled: i === pages.length - 1 || null, onclick: () => { [pages[i + 1], pages[i]] = [pages[i], pages[i + 1]]; draw(); } }, icon('caret-right', 16))));
         card.addEventListener('dragstart', (e) => { dragFrom = i; card.classList.add('drag'); e.dataTransfer.effectAllowed = 'move'; });
         card.addEventListener('dragend', () => card.classList.remove('drag'));
         card.addEventListener('dragover', (e) => { e.preventDefault(); card.classList.add('target'); });
@@ -310,12 +516,11 @@ function organize(body) {
         });
         return card;
       }));
-      count.textContent = `${pages.length} page${pages.length === 1 ? '' : 's'} in the new file. Drag to reorder.`;
+      count.textContent = `${pages.length} page${pages.length === 1 ? '' : 's'} in the new file. Drag pages to reorder.`;
     };
-    const count = $('p', { class: 'hint', style: 'margin:0 0 12px' });
-    const btn = $('button', { class: 'btn', onclick: () => run(btn, status, async () => {
+    const btn = actionBtn('Save PDF', 'download-simple', () => run(btn, status, async () => {
       if (!pages.length) throw new Error('You deleted every page. Keep at least one.');
-      const src = await loadLib(buf);
+      const src = await loadLib(ctx);
       const doc = await L().PDFDocument.create();
       const copied = await doc.copyPages(src, pages.map((p) => p.src));
       copied.forEach((pg, i) => {
@@ -323,240 +528,239 @@ function organize(body) {
         doc.addPage(pg);
       });
       download(await doc.save(), `${name}-organized.pdf`);
-    }) }, 'Save new PDF');
-    const reset = $('button', { class: 'btn ghost', onclick: () => { pages.splice(0, pages.length, ...[...Array(pdf.numPages).keys()].map((i) => ({ src: i, rot: 0 }))); draw(); } }, 'Start over');
-    const panel = $('div', { class: 'panel' }, count, grid, $('div', { class: 'row', style: 'margin-top:16px' }, btn, reset), status);
-    holder.append(panel);
+    }));
+    const reset = $('button', { class: 'btn ghost wide', onclick: () => { pages.splice(0, pages.length, ...fresh()); draw(); } }, icon('arrow-counter-clockwise', 18), 'Start over');
+    main.append(count, grid);
+    side.append(btn, reset, status);
     count.textContent = 'Drawing page previews…';
     for (let i = 1; i <= pdf.numPages; i++) {
       canvases.push((await renderPage(pdf, i, { width: 220 })).canvas);
-      if (i % 12 === 0 || i === pdf.numPages) { count.textContent = `Drawing previews ${i} of ${pdf.numPages}…`; }
+      if (i % 10 === 0) count.textContent = `Drawing previews ${i} of ${pdf.numPages}…`;
     }
     draw();
-  });
+  }, { preview: false });
 }
 
-/* Compress */
-function compress(body) {
-  singlePdf(body, (holder, { file, buf, pdf, name }) => {
-    const level = sel([['strong', 'Smallest file (lower quality)'], ['balanced', 'Balanced (recommended)'], ['light', 'Best quality (less saving)']], 'balanced');
-    const gray = $('input', { type: 'checkbox' });
+function removePages(body) {
+  singlePdf(body, ({ side, pdf, name, ...ctx }) => {
+    const ranges = txt('', 'e.g. 2, 4-6');
     const status = statusBox();
-    const btn = $('button', { class: 'btn', onclick: () => run(btn, status, async (say) => {
-      const cfg = { strong: [96, 0.5], balanced: [130, 0.68], light: [170, 0.82] }[level.value];
+    const btn = actionBtn('Remove pages', 'trash', () => run(btn, status, async () => {
+      const drop = new Set(parseRanges(ranges.value, pdf.numPages).flat());
+      if (drop.size >= pdf.numPages) throw new Error('That would remove every page. Keep at least one.');
+      const src = await loadLib(ctx);
+      const keep = src.getPageIndices().filter((i) => !drop.has(i));
       const doc = await L().PDFDocument.create();
-      for (let i = 1; i <= pdf.numPages; i++) {
-        say(`Compressing page ${i} of ${pdf.numPages}…`);
-        const { canvas, page } = await renderPage(pdf, i, { scale: cfg[0] / 72 });
-        if (gray.checked) {
-          const ctx = canvas.getContext('2d');
-          const d = ctx.getImageData(0, 0, canvas.width, canvas.height); const a = d.data;
-          for (let j = 0; j < a.length; j += 4) { const y = a[j] * 0.299 + a[j + 1] * 0.587 + a[j + 2] * 0.114; a[j] = a[j + 1] = a[j + 2] = y; }
-          ctx.putImageData(d, 0, 0);
-        }
-        const jpg = await doc.embedJpg(await blobBytes(await canvasBlob(canvas, 'image/jpeg', cfg[1])));
-        const vp = page.getViewport({ scale: 1 });
-        const p = doc.addPage([vp.width, vp.height]);
-        p.drawImage(jpg, { x: 0, y: 0, width: vp.width, height: vp.height });
-        canvas.width = canvas.height = 0;
-      }
-      const bytes = await doc.save();
-      const saved = 1 - bytes.length / file.size;
-      if (saved <= 0.02) {
-        return `This PDF is already small (${fmtSize(file.size)}); compressing would make it ${fmtSize(bytes.length)}. Nothing was downloaded. Try "Smallest file", or keep the original.`;
-      }
-      download(bytes, `${name}-compressed.pdf`);
-      return `Done: ${fmtSize(file.size)} → ${fmtSize(bytes.length)} (${Math.round(saved * 100)}% smaller). Your download has started.`;
-    }) }, 'Compress PDF');
-    holder.append($('div', { class: 'panel' },
-      $('div', { class: 'row' }, field('Strength', level), $('label', { class: 'c' }, gray, 'Black and white (smaller)')),
-      $('p', { class: 'hint' }, 'Best for scans and photos. Pages are turned into pictures, so text in the new file can no longer be selected or searched.'),
-      $('div', { class: 'row', style: 'margin-top:12px' }, btn), status));
+      (await doc.copyPages(src, keep)).forEach((p) => doc.addPage(p));
+      download(await doc.save(), `${name}-trimmed.pdf`);
+      return `Done: removed ${drop.size} page${drop.size > 1 ? 's' : ''}, ${keep.length} left.`;
+    }));
+    side.append(group(field('Pages to remove', ranges)), btn, status);
   });
 }
 
-/* Images to PDF */
-function imagesToPdf(body) {
+function rotate(body) {
+  singlePdf(body, ({ side, pdf, name, ...ctx }) => {
+    const by = sel([['90', 'Right (90°)'], ['180', 'Upside down (180°)'], ['270', 'Left (90°)']], '90');
+    const ranges = txt('', 'All pages, or e.g. 2, 5-7');
+    const status = statusBox();
+    const btn = actionBtn('Rotate PDF', 'arrow-clockwise', () => run(btn, status, async () => {
+      const doc = await loadLib(ctx);
+      const list = ranges.value.trim() ? new Set(parseRanges(ranges.value, pdf.numPages).flat()) : null;
+      doc.getPages().forEach((p, i) => { if (!list || list.has(i)) p.setRotation(L().degrees((p.getRotation().angle + +by.value) % 360)); });
+      download(await doc.save(), `${name}-rotated.pdf`);
+    }));
+    side.append(group(field('Turn', by), field('Pages', ranges)), btn, status);
+  });
+}
+
+function nUp(body) {
+  singlePdf(body, ({ side, name, ...ctx }) => {
+    const per = sel([['2', '2 pages per sheet'], ['4', '4 pages per sheet']], '2');
+    const size = sel([['a4', 'A4'], ['letter', 'US Letter']], 'a4');
+    const border = check('Thin border around each page', true);
+    const status = statusBox();
+    const btn = actionBtn('Make sheets', 'grid-four', () => run(btn, status, async (say) => {
+      const src = await loadLib(ctx);
+      const doc = await L().PDFDocument.create();
+      const n = +per.value;
+      let [W, H] = SIZES[size.value];
+      if (n === 2) [W, H] = [H, W]; // two portrait pages side by side on a landscape sheet
+      const cols = 2, rows = n / 2, m = 18;
+      const cw = (W - m * (cols + 1)) / cols, ch = (H - m * (rows + 1)) / rows;
+      const idx = src.getPageIndices();
+      for (let i = 0; i < idx.length; i += n) {
+        say(`Sheet ${i / n + 1} of ${Math.ceil(idx.length / n)}…`);
+        const sheet = doc.addPage([W, H]);
+        const emb = await doc.embedPdf(src, idx.slice(i, i + n));
+        emb.forEach((e, k) => {
+          const c = k % cols, r = Math.floor(k / cols);
+          const s = Math.min(cw / e.width, ch / e.height);
+          const w = e.width * s, h = e.height * s;
+          const x = m + c * (cw + m) + (cw - w) / 2, y = H - (m + (r + 1) * ch + r * m) + (ch - h) / 2;
+          sheet.drawPage(e, { x, y, width: w, height: h });
+          if (border.input.checked) sheet.drawRectangle({ x, y, width: w, height: h, borderColor: L().rgb(0.75, 0.75, 0.78), borderWidth: 0.6 });
+        });
+      }
+      download(await doc.save(), `${name}-${n}-per-sheet.pdf`);
+      return `Done: ${doc.getPageCount()} sheet${doc.getPageCount() > 1 ? 's' : ''}.`;
+    }));
+    side.append(group(field('Layout', per), field('Sheet size', size), border), btn, status);
+  });
+}
+
+/* ---------- Optimize ---------- */
+function compress(body) {
+  singlePdf(body, ({ side, pdf, name, bytes }) => {
+    const level = sel([['strong', 'Smallest file'], ['balanced', 'Balanced (recommended)'], ['light', 'Best quality']], 'balanced');
+    const gray = check('Black and white (even smaller)');
+    const status = statusBox();
+    const btn = actionBtn('Compress PDF', 'arrows-in', () => run(btn, status, async (say) => {
+      const [dpi, q] = { strong: [96, 0.5], balanced: [130, 0.68], light: [170, 0.82] }[level.value];
+      const out = await (await rasterize(pdf, { dpi, q, gray: gray.input.checked, say })).save();
+      const saved = 1 - out.length / bytes.length;
+      if (saved <= 0.02) return `This PDF is already small (${fmtSize(bytes.length)}). Compressing would make it ${fmtSize(out.length)}, so nothing was downloaded.`;
+      download(out, `${name}-compressed.pdf`);
+      return `Done: ${fmtSize(bytes.length)} to ${fmtSize(out.length)}, ${Math.round(saved * 100)}% smaller.`;
+    }));
+    side.append(group(field('Strength', level), gray, $('p', { class: 'hint' }, 'Best for scans and photos. Pages become pictures, so their text can no longer be selected.')), btn, status);
+  });
+}
+
+function grayscale(body) {
+  singlePdf(body, ({ side, pdf, name }) => {
+    const status = statusBox();
+    const btn = actionBtn('Make grayscale', 'circle-half', () => run(btn, status, async (say) => {
+      download(await (await rasterize(pdf, { dpi: 150, q: 0.85, gray: true, say })).save(), `${name}-grayscale.pdf`);
+    }));
+    side.append(group($('p', { class: 'hint' }, 'Every page becomes a black and white picture. Text in the new file can no longer be selected.')), btn, status);
+  });
+}
+
+function repair(body) {
+  const status = statusBox();
+  const zone = dropzone({ accept: 'application/pdf,.pdf', label: 'Select PDF file', onFiles: ([file]) => {
+    const btn = $('button');
+    run(btn, status, async (say) => {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const name = baseName(file.name);
+      say('Trying to rebuild the file structure…');
+      try {
+        const d = await L().PDFDocument.load(bytes, { throwOnInvalidObject: false, updateMetadata: false });
+        if (!d.getPageCount()) throw new Error('no pages');
+        download(await d.save(), `${name}-repaired.pdf`);
+        return `Repaired: ${d.getPageCount()} pages kept, text stays selectable.`;
+      } catch { /* deeper repair below */ }
+      say('Rebuilding each page from what can be read…');
+      const pdf = await pdfjs.getDocument({ data: bytes.slice(), isEvalSupported: false, stopAtErrors: false }).promise;
+      download(await (await rasterize(pdf, { dpi: 150, q: 0.85, say })).save(), `${name}-repaired.pdf`);
+      return `Repaired by redrawing ${pdf.numPages} page${pdf.numPages > 1 ? 's' : ''}. The text in this copy can no longer be selected.`;
+    });
+  } });
+  body.append(zone, status);
+}
+
+/* ---------- Convert ---------- */
+function imagesToPdf(body, scan) {
   const files = [];
   const status = statusBox();
-  const size = sel([['fit', 'Same as each image'], ['a4', 'A4'], ['letter', 'US Letter']], 'a4');
+  const size = sel([['a4', 'A4'], ['letter', 'US Letter'], ['fit', 'Same as photo']], 'a4');
   const orient = sel([['auto', 'Automatic'], ['portrait', 'Portrait'], ['landscape', 'Landscape']], 'auto');
-  const margin = sel([['0', 'None'], ['20', 'Small'], ['40', 'Large']], '20');
-  const btn = $('button', { class: 'btn', onclick: () => run(btn, status, async (say) => {
-    if (!files.length) throw new Error('Add at least one image.');
-    const doc = await L().PDFDocument.create();
-    for (const [i, f] of files.entries()) {
-      say(`Adding image ${i + 1} of ${files.length}…`);
-      const bmp = await createImageBitmap(f.file); // applies the photo's EXIF rotation
-      const c = $('canvas'); c.width = bmp.width; c.height = bmp.height;
-      const ctx = c.getContext('2d');
-      const isPng = f.file.type === 'image/png';
-      if (!isPng) { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height); }
-      ctx.drawImage(bmp, 0, 0); bmp.close();
-      const img = isPng ? await doc.embedPng(await blobBytes(await canvasBlob(c, 'image/png'))) : await doc.embedJpg(await blobBytes(await canvasBlob(c, 'image/jpeg', 0.92)));
-      const m = +margin.value;
-      let pw, ph;
-      if (size.value === 'fit') { pw = img.width * 0.75 + 2 * m; ph = img.height * 0.75 + 2 * m; }
-      else {
-        [pw, ph] = size.value === 'a4' ? [595.28, 841.89] : [612, 792];
-        const land = orient.value === 'landscape' || (orient.value === 'auto' && img.width > img.height);
-        if (land) [pw, ph] = [ph, pw];
-      }
-      const k = Math.min((pw - 2 * m) / img.width, (ph - 2 * m) / img.height);
-      const w = img.width * k, h = img.height * k;
-      doc.addPage([pw, ph]).drawImage(img, { x: (pw - w) / 2, y: (ph - h) / 2, width: w, height: h });
-    }
-    const bytes = await doc.save();
-    download(bytes, 'images.pdf');
-    return `Done: ${files.length} page${files.length > 1 ? 's' : ''}, ${fmtSize(bytes.length)}. Your download has started.`;
-  }) }, 'Make PDF');
-  const panel = $('div', { class: 'panel', style: 'display:none' });
-  const list = fileList(files, () => { panel.style.display = files.length ? '' : 'none'; }, true);
-  panel.append(list, $('div', { class: 'row', style: 'margin-top:14px' }, field('Page size', size), field('Orientation', orient), field('Margin', margin)), $('div', { class: 'row' }, btn), status);
-  body.append(dropzone({ accept: 'image/jpeg,image/png,image/webp,image/gif,image/bmp', multiple: true, onFiles: (fs) => { files.push(...fs.map((file) => ({ file, url: URL.createObjectURL(file) }))); list.redraw(); } }), panel);
+  const margin = sel([['0', 'None'], ['20', 'Small'], ['40', 'Large']], scan ? '0' : '20');
+  const look = check('Clean document look (black and white, more contrast)', scan);
+  const btn = actionBtn(scan ? 'Make PDF' : 'Convert to PDF', 'file-pdf', () => run(btn, status, async (say) => {
+    if (!files.length) throw new Error('Add at least one photo.');
+    const bytes = await imagesToPdfBytes(files.map((f) => f.file), { size: size.value, orient: orient.value, margin: +margin.value, scan: look.input.checked, say });
+    download(bytes, scan ? 'scan.pdf' : 'images.pdf');
+    return `Done: ${files.length} page${files.length > 1 ? 's' : ''}, ${fmtSize(bytes.length)}.`;
+  }));
+  const ws = $('div', { style: 'display:none' });
+  const holder = $('div'); ws.append(holder);
+  const w = workspace(holder);
+  const accept = 'image/jpeg,image/png,image/webp,image/gif,image/bmp';
+  const addFiles = (fs) => { files.push(...fs.map((file) => ({ file, url: URL.createObjectURL(file) }))); list.redraw(); };
+  const zone = dropzone({ accept, multiple: true, label: scan ? 'Take a photo' : 'Select photos', capture: scan ? 'environment' : null, onFiles: addFiles });
+  const list = fileList(files, () => { ws.style.display = files.length ? '' : 'none'; zone.style.display = files.length ? 'none' : ''; }, true);
+  const add = dropzone({ accept, multiple: true, label: scan ? 'Take another photo' : 'Add more photos', capture: scan ? 'environment' : null, onFiles: addFiles });
+  add.classList.add('slim');
+  w.main.append($('div', { class: 'card' }, list), add);
+  w.side.append(group(field('Page size', size), field('Orientation', orient), field('Margin', margin), look), btn, status);
+  body.append(zone, ws);
 }
 
-/* PDF to images */
+function textToPdf(body) {
+  const area = $('textarea', { class: 'write', placeholder: 'Type or paste your text here…', 'aria-label': 'Text' });
+  const size = sel([[10, '10'], [11, '11'], [12, '12'], [14, '14'], [16, '16']], 12);
+  const font = sel([['Helvetica', 'Sans (Helvetica)'], ['TimesRoman', 'Serif (Times)'], ['Courier', 'Mono (Courier)']], 'Helvetica');
+  const page = sel([['a4', 'A4'], ['letter', 'US Letter']], 'a4');
+  const status = statusBox();
+  const btn = actionBtn('Make PDF', 'file-pdf', () => run(btn, status, async () => {
+    const text = area.value.replace(/\r/g, '').replace(/\t/g, '    ');
+    if (!text.trim()) throw new Error('Type or paste some text first.');
+    const doc = await L().PDFDocument.create();
+    const f = await doc.embedFont(L().StandardFonts[font.value]);
+    const sz = +size.value, lh = sz * 1.4, m = 56;
+    const [W, H] = SIZES[page.value];
+    const latin = canEncode(f, text);
+    const mctx = $('canvas').getContext('2d'); mctx.font = `${sz * 4}px sans-serif`;
+    const width = (s) => latin ? f.widthOfTextAtSize(s, sz) : mctx.measureText(s).width / 4;
+    const lines = [];
+    for (const para of text.split('\n')) {
+      if (!para) { lines.push(''); continue; }
+      let line = '';
+      for (const w of para.split(/(\s+)/)) {
+        if (width(line + w) > W - 2 * m && line.trim()) { lines.push(line.trimEnd()); line = w.trimStart(); }
+        else line += w;
+      }
+      lines.push(line);
+    }
+    let p = null, y = 0;
+    for (const line of lines) {
+      if (!p || y < m) { p = doc.addPage([W, H]); y = H - m - sz; }
+      if (line) {
+        if (latin) p.drawText(line, { x: m, y, size: sz, font: f, color: L().rgb(0.1, 0.1, 0.12) });
+        else { const r = await textPng(line, sz, '#1a1a1f', 'sans-serif'); p.drawImage(await doc.embedPng(r.bytes), { x: m - 2, y: y - sz * 0.25, width: r.w, height: r.h }); }
+      }
+      y -= lh;
+    }
+    download(await doc.save(), 'text.pdf');
+    return `Done: ${doc.getPageCount()} page${doc.getPageCount() > 1 ? 's' : ''}.`;
+  }));
+  const holder = $('div'); body.append(holder);
+  const w = workspace(holder);
+  w.main.append(area);
+  w.side.append(group(field('Font', font), field('Size', size), field('Page size', page)), btn, status);
+}
+
 function pdfToImages(body) {
-  singlePdf(body, (holder, { pdf, name }) => {
-    const fmt = sel([['png', 'PNG (sharp, bigger)'], ['jpg', 'JPG (smaller)']], 'png');
+  singlePdf(body, ({ side, pdf, name }) => {
+    const fmt = sel([['jpg', 'JPG (smaller)'], ['png', 'PNG (sharpest)']], 'jpg');
     const dpi = sel([['72', 'Screen (72 DPI)'], ['150', 'Standard (150 DPI)'], ['300', 'Print (300 DPI)']], '150');
-    const ranges = txt('', `All pages, or e.g. 1-3, 7`);
+    const ranges = txt('', 'All pages, or e.g. 1-3, 7');
     const status = statusBox();
-    const btn = $('button', { class: 'btn', onclick: () => run(btn, status, async (say) => {
+    const btn = actionBtn('Convert to images', 'images', () => run(btn, status, async (say) => {
       const list = ranges.value.trim() ? parseRanges(ranges.value, pdf.numPages).flat() : [...Array(pdf.numPages).keys()];
       const outs = [];
       for (const [k, i] of list.entries()) {
         say(`Saving page ${i + 1} (${k + 1} of ${list.length})…`);
         const { canvas } = await renderPage(pdf, i + 1, { scale: +dpi.value / 72 });
-        const b = await canvasBlob(canvas, fmt.value === 'png' ? 'image/png' : 'image/jpeg', 0.9);
-        outs.push({ name: `${name}-page-${i + 1}.${fmt.value}`, bytes: await blobBytes(b) });
+        outs.push({ name: `${name}-page-${i + 1}.${fmt.value}`, bytes: await blobBytes(await canvasBlob(canvas, fmt.value === 'png' ? 'image/png' : 'image/jpeg', 0.9)) });
         canvas.width = canvas.height = 0;
       }
       downloadMany(outs, `${name}-images.zip`);
-      return `Done: ${outs.length} image${outs.length > 1 ? 's' : ''}${outs.length > 1 ? ' in one .zip' : ''}. Your download has started.`;
-    }) }, 'Save images');
-    holder.append($('div', { class: 'panel' }, $('div', { class: 'row' }, field('Format', fmt), field('Quality', dpi), field('Pages', ranges, 'f grow')), $('div', { class: 'row' }, btn), status));
+      return `Done: ${outs.length} image${outs.length > 1 ? 's in one .zip' : ''}.`;
+    }));
+    side.append(group(field('Format', fmt), field('Quality', dpi), field('Pages', ranges)), btn, status);
   });
 }
 
-/* Page numbers */
-function pageNumbers(body) {
-  singlePdf(body, (holder, { buf, pdf, name }) => {
-    const pos = sel([['bc', 'Bottom centre'], ['br', 'Bottom right'], ['bl', 'Bottom left'], ['tc', 'Top centre'], ['tr', 'Top right'], ['tl', 'Top left']], 'bc');
-    const style = sel([['{n}', '1'], ['Page {n}', 'Page 1'], ['Page {n} of {total}', 'Page 1 of 9'], ['{n} / {total}', '1 / 9'], ['- {n} -', '- 1 -']], '{n}');
-    const start = num(1, 0, 99999);
-    const size = num(11, 6, 48);
-    const color = $('input', { type: 'color', value: '#222222' });
-    const skip = $('input', { type: 'checkbox' });
-    const status = statusBox();
-    const btn = $('button', { class: 'btn', onclick: () => run(btn, status, async () => {
-      const doc = await loadLib(buf);
-      const font = await doc.embedFont(L().StandardFonts.Helvetica);
-      const pages = doc.getPages();
-      const first = skip.checked ? 1 : 0;
-      const total = pages.length - first + (+start.value) - 1;
-      const sz = +size.value, col = hexRgb(color.value), m = 28;
-      pages.forEach((p, i) => {
-        if (i < first) return;
-        const label = style.value.replace('{n}', i - first + (+start.value)).replace('{total}', total);
-        const { width, height } = p.getSize();
-        const { x: ox, y: oy } = p.getCropBox ? p.getCropBox() : { x: 0, y: 0 };
-        const w = font.widthOfTextAtSize(label, sz);
-        const x = ox + (pos.value[1] === 'c' ? (width - w) / 2 : pos.value[1] === 'r' ? width - m - w : m);
-        const y = oy + (pos.value[0] === 'b' ? m - sz / 2 : height - m - sz / 2);
-        p.drawText(label, { x, y, size: sz, font, color: col });
-      });
-      download(await doc.save(), `${name}-numbered.pdf`);
-    }) }, 'Add page numbers');
-    holder.append($('div', { class: 'panel' },
-      $('div', { class: 'row' }, field('Position', pos), field('Style', style), field('First number', start), field('Size', size), field('Colour', color)),
-      $('div', { class: 'row' }, $('label', { class: 'c' }, skip, `Don't number the first page (cover)`)),
-      $('div', { class: 'row' }, btn), status));
-  });
-}
-
-/* Watermark */
-function watermark(body) {
-  singlePdf(body, (holder, { buf, name }) => {
-    const text = txt('CONFIDENTIAL');
-    const size = num(60, 8, 200);
-    const opacity = sel([['0.12', 'Very light'], ['0.22', 'Light'], ['0.4', 'Medium'], ['0.7', 'Strong']], '0.22');
-    const angle = sel([['45', 'Diagonal'], ['0', 'Straight']], '45');
-    const color = $('input', { type: 'color', value: '#c81e1e' });
-    const status = statusBox();
-    const btn = $('button', { class: 'btn', onclick: () => run(btn, status, async () => {
-      const t = text.value.trim();
-      if (!t) throw new Error('Type the watermark text.');
-      const doc = await loadLib(buf);
-      const font = await doc.embedFont(L().StandardFonts.HelveticaBold);
-      const sz = +size.value, op = +opacity.value, a = +angle.value * Math.PI / 180;
-      let img = null, iw, ih;
-      if (!canEncode(font, t)) { const r = await textPng(t, sz, color.value, 'Helvetica, Arial, sans-serif', 'bold'); img = await doc.embedPng(r.bytes); iw = r.w; ih = r.h; }
-      else { iw = font.widthOfTextAtSize(t, sz); ih = sz * 0.72; }
-      for (const p of doc.getPages()) {
-        const { width, height } = p.getSize();
-        const box = p.getCropBox();
-        const cx = box.x + width / 2, cy = box.y + height / 2;
-        // start point so that the text's centre sits on the page centre after rotation
-        const x = cx - (iw / 2) * Math.cos(a) + (ih / 2) * Math.sin(a);
-        const y = cy - (iw / 2) * Math.sin(a) - (ih / 2) * Math.cos(a);
-        const rot = L().degrees(+angle.value);
-        if (img) p.drawImage(img, { x, y, width: iw, height: ih, rotate: rot, opacity: op });
-        else p.drawText(t, { x, y, size: sz, font, color: hexRgb(color.value), rotate: rot, opacity: op });
-      }
-      download(await doc.save(), `${name}-watermarked.pdf`);
-    }) }, 'Add watermark');
-    holder.append($('div', { class: 'panel' },
-      $('div', { class: 'row' }, field('Text', text, 'f grow'), field('Size', size)),
-      $('div', { class: 'row' }, field('Strength', opacity), field('Angle', angle), field('Colour', color)),
-      $('div', { class: 'row' }, btn), status));
-  });
-}
-
-/* Rotate */
-function rotate(body) {
-  singlePdf(body, (holder, { buf, pdf, name }) => {
-    const by = sel([['90', '90° clockwise'], ['180', '180° (upside down)'], ['270', '90° anticlockwise']], '90');
-    const ranges = txt('', 'All pages, or e.g. 2, 5-7');
-    const status = statusBox();
-    const btn = $('button', { class: 'btn', onclick: () => run(btn, status, async () => {
-      const doc = await loadLib(buf);
-      const list = ranges.value.trim() ? new Set(parseRanges(ranges.value, pdf.numPages).flat()) : null;
-      doc.getPages().forEach((p, i) => { if (!list || list.has(i)) p.setRotation(L().degrees((p.getRotation().angle + +by.value) % 360)); });
-      download(await doc.save(), `${name}-rotated.pdf`);
-    }) }, 'Rotate PDF');
-    holder.append($('div', { class: 'panel' }, $('div', { class: 'row' }, field('Turn', by), field('Pages', ranges, 'f grow')), $('div', { class: 'row' }, btn), status));
-  });
-}
-
-/* Remove pages */
-function removePages(body) {
-  singlePdf(body, (holder, { buf, pdf, name }) => {
-    const ranges = txt('', 'e.g. 2, 4-6');
-    const status = statusBox();
-    const btn = $('button', { class: 'btn', onclick: () => run(btn, status, async () => {
-      const drop = new Set(parseRanges(ranges.value, pdf.numPages).flat());
-      if (drop.size >= pdf.numPages) throw new Error('That would remove every page. Keep at least one.');
-      const src = await loadLib(buf);
-      const keep = src.getPageIndices().filter((i) => !drop.has(i));
-      const doc = await L().PDFDocument.create();
-      (await doc.copyPages(src, keep)).forEach((p) => doc.addPage(p));
-      download(await doc.save(), `${name}-trimmed.pdf`);
-      return `Done: removed ${drop.size} page${drop.size > 1 ? 's' : ''}, ${keep.length} left. Your download has started.`;
-    }) }, 'Remove pages');
-    holder.append($('div', { class: 'panel' }, $('div', { class: 'row' }, field('Pages to remove', ranges, 'f grow')), $('div', { class: 'row' }, btn), status));
-  });
-}
-
-/* PDF to text */
 function pdfToText(body) {
-  singlePdf(body, async (holder, { pdf, name }) => {
-    const area = $('textarea', { readonly: true, 'aria-label': 'Text from the PDF' });
+  singlePdf(body, async ({ main, side, pdf, name }) => {
+    const area = $('textarea', { class: 'write', readonly: true, 'aria-label': 'Text from the PDF' });
     const status = statusBox();
-    const dl = $('button', { class: 'btn', onclick: () => download(new Blob([area.value], { type: 'text/plain;charset=utf-8' }), `${name}.txt`) }, 'Download .txt');
-    const copy = $('button', { class: 'btn ghost', onclick: async () => { await navigator.clipboard.writeText(area.value); status.set('ok', 'Copied to the clipboard.'); } }, 'Copy all');
-    holder.append($('div', { class: 'panel' }, area, $('div', { class: 'row', style: 'margin-top:12px' }, dl, copy), status));
+    const dl = actionBtn('Download .txt', 'download-simple', () => download(new Blob([area.value], { type: 'text/plain;charset=utf-8' }), `${name}.txt`));
+    const copy = $('button', { class: 'btn ghost wide', onclick: async () => { await navigator.clipboard.writeText(area.value); status.set('ok', 'Copied.'); } }, 'Copy all');
+    main.append(area); side.append(dl, copy, status);
     let out = '';
     for (let i = 1; i <= pdf.numPages; i++) {
       status.set('info', `Reading page ${i} of ${pdf.numPages}…`);
@@ -566,112 +770,337 @@ function pdfToText(body) {
       out += (pdf.numPages > 1 ? `--- Page ${i} ---\n` : '') + s.trim() + '\n\n';
     }
     area.value = out.trim();
-    if (!out.replace(/--- Page \d+ ---/g, '').trim()) status.set('err', 'No text found. This PDF is probably a scan (pictures of pages), which has no text inside to copy.');
+    if (!out.replace(/--- Page \d+ ---/g, '').trim()) status.set('err', 'No text found. This PDF is probably a scan (pictures of pages), so there is no text inside to copy.');
     else status.set('ok', `Read ${pdf.numPages} page${pdf.numPages > 1 ? 's' : ''}.`);
+  }, { preview: false });
+}
+
+/* ---------- Edit ---------- */
+function pageNumbers(body) {
+  singlePdf(body, ({ side, name, ...ctx }) => {
+    const pos = sel([['bc', 'Bottom centre'], ['br', 'Bottom right'], ['bl', 'Bottom left'], ['tc', 'Top centre'], ['tr', 'Top right'], ['tl', 'Top left']], 'bc');
+    const style = sel([['{n}', '1'], ['Page {n}', 'Page 1'], ['Page {n} of {total}', 'Page 1 of 9'], ['{n} / {total}', '1 / 9']], '{n}');
+    const start = num(1, 0, 99999);
+    const size = num(11, 6, 48);
+    const color = $('input', { type: 'color', value: '#222222' });
+    const skip = check('Skip the first page (cover)');
+    const status = statusBox();
+    const btn = actionBtn('Add page numbers', 'list-numbers', () => run(btn, status, async () => {
+      const doc = await loadLib(ctx);
+      const font = await doc.embedFont(L().StandardFonts.Helvetica);
+      const pages = doc.getPages();
+      const first = skip.input.checked ? 1 : 0;
+      const total = pages.length - first + (+start.value) - 1;
+      const sz = +size.value, col = hexRgb(color.value), m = 28;
+      pages.forEach((p, i) => {
+        if (i < first) return;
+        const label = style.value.replace('{n}', i - first + (+start.value)).replace('{total}', total);
+        const box = p.getCropBox();
+        const w = font.widthOfTextAtSize(label, sz);
+        const x = box.x + (pos.value[1] === 'c' ? (box.width - w) / 2 : pos.value[1] === 'r' ? box.width - m - w : m);
+        const y = box.y + (pos.value[0] === 'b' ? m - sz / 2 : box.height - m - sz / 2);
+        p.drawText(label, { x, y, size: sz, font, color: col });
+      });
+      download(await doc.save(), `${name}-numbered.pdf`);
+    }));
+    side.append(group(field('Position', pos), field('Style', style), $('div', { class: 'two' }, field('First number', start), field('Size', size)), field('Colour', color), skip), btn, status);
   });
 }
 
-/* Metadata */
-function metadata(body) {
-  singlePdf(body, async (holder, { buf, name }) => {
-    const doc = await loadLib(buf);
-    const f = {
-      title: txt(doc.getTitle() || ''), author: txt(doc.getAuthor() || ''), subject: txt(doc.getSubject() || ''),
-      keywords: txt(doc.getKeywords() || '', 'comma, separated'), creator: txt(doc.getCreator() || ''), producer: txt(doc.getProducer() || ''),
-    };
+function watermark(body) {
+  singlePdf(body, ({ side, pdf, name, ...ctx }) => {
+    const text = txt('CONFIDENTIAL');
+    const size = num(60, 8, 200);
+    const opacity = sel([['0.12', 'Very light'], ['0.22', 'Light'], ['0.4', 'Medium'], ['0.7', 'Strong']], '0.22');
+    const angle = sel([['45', 'Diagonal'], ['0', 'Straight']], '45');
+    const color = $('input', { type: 'color', value: '#c81e1e' });
+    const ranges = txt('', 'All pages, or e.g. 1-3');
     const status = statusBox();
-    const save = $('button', { class: 'btn', onclick: () => run(save, status, async () => {
-      const d = await loadLib(buf);
+    const btn = actionBtn('Add watermark', 'drop', () => run(btn, status, async () => {
+      const t = text.value.trim();
+      if (!t) throw new Error('Type the watermark text.');
+      const doc = await loadLib(ctx);
+      const font = await doc.embedFont(L().StandardFonts.HelveticaBold);
+      const sz = +size.value, op = +opacity.value, a = +angle.value * Math.PI / 180;
+      const only = ranges.value.trim() ? new Set(parseRanges(ranges.value, pdf.numPages).flat()) : null;
+      let img = null, iw, ih;
+      if (!canEncode(font, t)) { const r = await textPng(t, sz, color.value, 'Helvetica, Arial, sans-serif', 'bold'); img = await doc.embedPng(r.bytes); iw = r.w; ih = r.h; }
+      else { iw = font.widthOfTextAtSize(t, sz); ih = sz * 0.72; }
+      doc.getPages().forEach((p, i) => {
+        if (only && !only.has(i)) return;
+        const box = p.getCropBox();
+        const cx = box.x + box.width / 2, cy = box.y + box.height / 2;
+        const x = cx - (iw / 2) * Math.cos(a) + (ih / 2) * Math.sin(a);
+        const y = cy - (iw / 2) * Math.sin(a) - (ih / 2) * Math.cos(a);
+        const rot = L().degrees(+angle.value);
+        if (img) p.drawImage(img, { x, y, width: iw, height: ih, rotate: rot, opacity: op });
+        else p.drawText(t, { x, y, size: sz, font, color: hexRgb(color.value), rotate: rot, opacity: op });
+      });
+      download(await doc.save(), `${name}-watermarked.pdf`);
+    }));
+    side.append(group(field('Text', text), $('div', { class: 'two' }, field('Size', size), field('Colour', color)), field('Strength', opacity), field('Angle', angle), field('Pages', ranges)), btn, status);
+  });
+}
+
+function crop(body) {
+  singlePdf(body, async ({ main, side, pdf, name, ...ctx }) => {
+    const v = { t: num(10, 0, 200), r: num(10, 0, 200), b: num(10, 0, 200), l: num(10, 0, 200) };
+    const ranges = txt('', 'All pages, or e.g. 2-4');
+    const { canvas, base } = await renderPage(pdf, 1, { width: 420 });
+    const keep = $('div', { class: 'keep' });
+    const pv = $('div', { class: 'croppv' }, canvas, keep);
+    main.append($('p', { class: 'hint' }, 'Page 1 preview. The blue box is what stays.'), pv);
+    const upd = () => {
+      const k = 100 / base.width, kh = 100 / base.height;
+      Object.assign(keep.style, { left: (+v.l.value * MM * k) + '%', right: (+v.r.value * MM * k) + '%', top: (+v.t.value * MM * kh) + '%', bottom: (+v.b.value * MM * kh) + '%' });
+    };
+    Object.values(v).forEach((i) => i.addEventListener('input', upd)); upd();
+    const status = statusBox();
+    const btn = actionBtn('Crop PDF', 'crop', () => run(btn, status, async () => {
+      const doc = await loadLib(ctx);
+      const only = ranges.value.trim() ? new Set(parseRanges(ranges.value, pdf.numPages).flat()) : null;
+      const [t, r, b, l] = [v.t, v.r, v.b, v.l].map((i) => Math.max(0, +i.value || 0) * MM);
+      doc.getPages().forEach((p, i) => {
+        if (only && !only.has(i)) return;
+        const box = p.getCropBox();
+        const w = box.width - l - r, h = box.height - t - b;
+        if (w < 20 || h < 20) throw new Error(`Those margins leave nothing of page ${i + 1}. Use smaller numbers.`);
+        p.setCropBox(box.x + l, box.y + b, w, h);
+        p.setMediaBox(box.x + l, box.y + b, w, h);
+      });
+      download(await doc.save(), `${name}-cropped.pdf`);
+    }));
+    side.append(group($('p', { class: 'hint' }, 'Cut from each edge, in millimetres.'), $('div', { class: 'two' }, field('Top', v.t), field('Bottom', v.b)), $('div', { class: 'two' }, field('Left', v.l), field('Right', v.r)), field('Pages', ranges)), btn, status);
+  }, { preview: false });
+}
+
+function resize(body) {
+  singlePdf(body, ({ side, name, ...ctx }) => {
+    const size = sel([['a4', 'A4'], ['letter', 'US Letter'], ['legal', 'US Legal'], ['a3', 'A3'], ['a5', 'A5']], 'a4');
+    const status = statusBox();
+    const btn = actionBtn('Resize pages', 'arrows-out', () => run(btn, status, async (say) => {
+      const src = await loadLib(ctx);
+      const doc = await L().PDFDocument.create();
+      const idx = src.getPageIndices();
+      const emb = await doc.embedPdf(src, idx);
+      emb.forEach((e, i) => {
+        say(`Page ${i + 1} of ${idx.length}…`);
+        let [W, H] = SIZES[size.value];
+        if (e.width > e.height) [W, H] = [H, W];
+        const s = Math.min(W / e.width, H / e.height);
+        const p = doc.addPage([W, H]);
+        p.drawPage(e, { x: (W - e.width * s) / 2, y: (H - e.height * s) / 2, width: e.width * s, height: e.height * s });
+        const rot = src.getPage(i).getRotation().angle;
+        if (rot) p.setRotation(L().degrees(rot));
+      });
+      download(await doc.save(), `${name}-${size.value}.pdf`);
+    }));
+    side.append(group(field('New page size', size), $('p', { class: 'hint' }, 'Each page is scaled to fit, keeping its shape. Landscape pages stay landscape.')), btn, status);
+  });
+}
+
+function fillForms(body) {
+  singlePdf(body, async ({ main, side, name, ...ctx }) => {
+    const doc = await loadLib(ctx);
+    const form = doc.getForm();
+    const P = L();
+    const rows = [];
+    for (const f of form.getFields()) {
+      const label = f.getName().replace(/[._]/g, ' ');
+      let input, apply;
+      if (f instanceof P.PDFTextField) { input = $('input', { type: 'text', value: f.getText() || '' }); apply = (g) => g.setText(input.value); }
+      else if (f instanceof P.PDFCheckBox) { input = $('input', { type: 'checkbox', checked: f.isChecked() || null }); apply = (g) => input.checked ? g.check() : g.uncheck(); }
+      else if (f instanceof P.PDFDropdown || f instanceof P.PDFOptionList) { input = sel([['', '(none)'], ...f.getOptions().map((o) => [o, o])], f.getSelected()[0] || ''); apply = (g) => input.value ? g.select(input.value) : g.clear(); }
+      else if (f instanceof P.PDFRadioGroup) { input = sel([['', '(none)'], ...f.getOptions().map((o) => [o, o])], f.getSelected() || ''); apply = (g) => input.value ? g.select(input.value) : g.clear(); }
+      else continue;
+      rows.push({ name: f.getName(), apply });
+      main.append(input.type === 'checkbox' ? $('label', { class: 'c formrow' }, input, $('span', {}, label)) : field(label, input, 'f formrow'));
+    }
+    const status = statusBox();
+    if (!rows.length) {
+      status.set('err', 'This PDF has no fillable fields. Use Edit PDF or Sign PDF to type on it instead.');
+      side.append(status); return;
+    }
+    main.prepend($('p', { class: 'hint' }, `${rows.length} field${rows.length > 1 ? 's' : ''} found.`));
+    const flat = check('Lock the answers (flatten)');
+    const btn = actionBtn('Save filled PDF', 'download-simple', () => run(btn, status, async () => {
+      const d = await loadLib(ctx);
+      const fm = d.getForm();
+      for (const r of rows) r.apply(fm.getField(r.name));
+      if (flat.input.checked) fm.flatten();
+      download(await d.save(), `${name}-filled.pdf`);
+    }));
+    side.append(group(flat), btn, status);
+  }, { preview: false });
+}
+
+function flatten(body) {
+  singlePdf(body, ({ side, name, ...ctx }) => {
+    const status = statusBox();
+    const btn = actionBtn('Flatten PDF', 'stack-simple', () => run(btn, status, async () => {
+      const d = await loadLib(ctx);
+      const n = d.getForm().getFields().length;
+      if (!n) throw new Error('This PDF has no form fields to flatten.');
+      d.getForm().flatten();
+      download(await d.save(), `${name}-flat.pdf`);
+      return `Done: ${n} field${n > 1 ? 's' : ''} locked into the page.`;
+    }));
+    side.append(group($('p', { class: 'hint' }, 'Form answers become part of the page, so nobody can edit them.')), btn, status);
+  });
+}
+
+function metadata(body) {
+  singlePdf(body, async ({ side, name, ...ctx }) => {
+    const doc = await loadLib(ctx);
+    const f = { title: txt(doc.getTitle() || ''), author: txt(doc.getAuthor() || ''), subject: txt(doc.getSubject() || ''), keywords: txt(doc.getKeywords() || '', 'comma, separated'), creator: txt(doc.getCreator() || ''), producer: txt(doc.getProducer() || '') };
+    const status = statusBox();
+    const save = actionBtn('Save PDF', 'download-simple', () => run(save, status, async () => {
+      const d = await loadLib(ctx);
       d.setTitle(f.title.value); d.setAuthor(f.author.value); d.setSubject(f.subject.value);
       d.setKeywords(f.keywords.value.split(',').map((s) => s.trim()).filter(Boolean));
       d.setCreator(f.creator.value); d.setProducer(f.producer.value); d.setModificationDate(new Date());
-      download(await d.save({ updateFieldAppearances: false }), `${name}.pdf`);
-    }) }, 'Save PDF');
-    const wipe = $('button', { class: 'btn ghost', onclick: () => run(wipe, status, async () => {
-      const d = await loadLib(buf);
+      download(await d.save(), `${name}.pdf`);
+    }));
+    const wipe = $('button', { class: 'btn ghost wide', onclick: () => run(wipe, status, async () => {
+      const d = await loadLib(ctx);
       d.setTitle(''); d.setAuthor(''); d.setSubject(''); d.setKeywords([]); d.setCreator(''); d.setProducer('');
       d.setCreationDate(new Date(0)); d.setModificationDate(new Date(0));
       download(await d.save(), `${name}-clean.pdf`);
-      return 'Done: title, author, subject, keywords, app names and dates were wiped. Your download has started.';
-    }) }, 'Wipe all properties');
-    holder.append($('div', { class: 'panel' },
-      $('div', { class: 'row' }, field('Title', f.title, 'f grow'), field('Author', f.author, 'f grow')),
-      $('div', { class: 'row' }, field('Subject', f.subject, 'f grow'), field('Keywords', f.keywords, 'f grow')),
-      $('div', { class: 'row' }, field('Made with (creator)', f.creator, 'f grow'), field('Producer', f.producer, 'f grow')),
-      $('div', { class: 'row' }, save, wipe), status));
+      return 'Done: title, author, subject, keywords, app names and dates were wiped.';
+    }) }, 'Wipe everything');
+    side.append(group(field('Title', f.title), field('Author', f.author), field('Subject', f.subject), field('Keywords', f.keywords), field('Made with', f.creator), field('Producer', f.producer)), save, wipe, status);
   });
 }
 
-/* Sign & fill */
-function sign(body) {
-  singlePdf(body, async (holder, { buf, pdf, name }) => {
+/* ---------- Security ---------- */
+function protect(body) {
+  singlePdf(body, ({ side, name, ...ctx }) => {
+    const pw = $('input', { type: 'password', autocomplete: 'new-password' });
+    const pw2 = $('input', { type: 'password', autocomplete: 'new-password' });
+    const print = check('Allow printing', true), copy = check('Allow copying text', false), edit = check('Allow editing', false);
+    const status = statusBox();
+    const btn = actionBtn('Protect PDF', 'lock', () => run(btn, status, async () => {
+      if (pw.value.length < 4) throw new Error('Use a password of at least 4 characters.');
+      if (pw.value !== pw2.value) throw new Error('The two passwords are not the same.');
+      const d = await loadLib(ctx);
+      d.encrypt({ userPassword: pw.value, ownerPassword: pw.value + ':owner:' + crypto.randomUUID(), permissions: { printing: print.input.checked ? 'highResolution' : false, copying: copy.input.checked, modifying: edit.input.checked, annotating: edit.input.checked, fillingForms: true } });
+      download(await d.save(), `${name}-protected.pdf`);
+      return 'Done. Anyone opening this PDF now needs the password. Keep it safe: it cannot be recovered.';
+    }));
+    side.append(group(field('Password', pw), field('Type it again', pw2), print, copy, edit), btn, status);
+  });
+}
+
+function unlock(body) {
+  singlePdf(body, ({ side, name, ...ctx }) => {
+    const status = statusBox();
+    const btn = actionBtn('Unlock PDF', 'lock-open', () => run(btn, status, async () => {
+      const d = await loadLib(ctx);
+      download(await d.save(), `${name}-unlocked.pdf`);
+      return ctx.password ? 'Done: the new copy opens without a password.' : 'Done: the new copy has no password or copy and print limits.';
+    }));
+    side.append(group($('p', { class: 'hint' }, 'Only for PDFs you have the right to open. If it asks for a password, you need to know it.')), btn, status);
+  });
+}
+
+/* ---------- Editor: Sign, Edit and Redact share one page canvas ---------- */
+const EDIT_TOOLS = {
+  sign: [['sig', 'signature', 'Signature'], ['text', 'text-t', 'Text'], ['date', 'calendar-blank', 'Date'], ['tick', 'check', 'Tick'], ['cross', 'x', 'Cross']],
+  edit: [['text', 'text-t', 'Text'], ['image', 'image', 'Picture'], ['highlight', 'highlighter', 'Highlight'], ['whiteout', 'eraser', 'White-out'], ['rect', 'rectangle', 'Box'], ['sig', 'signature', 'Signature']],
+  redact: [['redact', 'rectangle', 'Black-out box']],
+};
+function editor(body, kind) {
+  singlePdf(body, async ({ main, side, pdf, name, ...ctx }) => {
     const items = [];
-    let mode = null, sigPng = null, active = null;
-    const size = sel([[9, '9'], [11, '11'], [12, '12'], [14, '14'], [18, '18'], [24, '24']], 12);
-    const color = $('input', { type: 'color', value: '#111111', 'aria-label': 'Text colour' });
-    const hint = $('span', { class: 'hint', style: 'margin:0' }, 'Pick what to add, then click on the page.');
+    let mode = null, sigPng = null, imgPick = null, active = null;
+    const size = sel([[9, '9'], [11, '11'], [12, '12'], [14, '14'], [18, '18'], [24, '24'], [32, '32']], 12);
+    const color = $('input', { type: 'color', value: '#111111', 'aria-label': 'Colour' });
+    const hint = $('p', { class: 'hint' });
     const status = statusBox();
     const modeBtns = {};
+    const setHint = () => { hint.textContent = mode ? 'Click on the page where it should go. Drag the round handle to move it.' : kind === 'redact' ? 'Pick Black-out box, then click on what to hide. Drag the corner to resize.' : 'Pick a tool, then click on the page.'; };
     const setMode = (m) => {
       mode = mode === m ? null : m;
-      for (const [k, b] of Object.entries(modeBtns)) b.classList.toggle('on', k === mode);
-      pagesEl.querySelectorAll('.pg').forEach((p) => p.classList.toggle('placing', !!mode));
-      hint.textContent = mode ? 'Now click on the page where it should go.' : 'Pick what to add, then click on the page.';
+      for (const [k, b] of Object.entries(modeBtns)) { b.classList.toggle('on', k === mode); b.setAttribute('aria-pressed', String(k === mode)); }
+      main.querySelectorAll('.pg').forEach((p) => p.classList.toggle('placing', !!mode));
+      setHint();
     };
-    const mk = (k, label, fn) => (modeBtns[k] = $('button', { class: 'btn ghost sm', onclick: fn || (() => setMode(k)) }, label));
-    const bar = $('div', { class: 'sticky' },
-      mk('sig', '✍️ Signature', async () => { if (!sigPng) { sigPng = await signatureModal(); if (!sigPng) return; } setMode('sig'); }),
-      mk('text', 'T Text'), mk('date', '📅 Date'), mk('tick', '✓ Tick'), mk('cross', '✕ Cross'),
-      $('label', { class: 'c' }, 'Size', size), color,
-      $('button', { class: 'btn ghost sm', onclick: async () => { const s = await signatureModal(); if (s) { sigPng = s; if (mode !== 'sig') setMode('sig'); } } }, 'New signature'),
-      $('span', { style: 'flex:1' }));
-    const saveBtn = $('button', { class: 'btn sm', onclick: () => run(saveBtn, status, () => saveSigned()) }, 'Save signed PDF');
-    bar.append(saveBtn);
-    const pagesEl = $('div', { class: 'pages' });
-    holder.append(bar, $('div', { style: 'margin:8px 0' }, hint), status, pagesEl);
+    const picker = $('input', { type: 'file', accept: 'image/*', class: 'vh' });
+    picker.addEventListener('change', async () => {
+      const f = picker.files[0]; picker.value = '';
+      if (!f) return;
+      const bmp = await createImageBitmap(f); const c = $('canvas'); c.width = bmp.width; c.height = bmp.height; c.getContext('2d').drawImage(bmp, 0, 0);
+      const blob = await canvasBlob(c, 'image/png');
+      imgPick = { bytes: await blobBytes(blob), w: bmp.width, h: bmp.height, url: URL.createObjectURL(blob) };
+      if (mode !== 'image') setMode('image');
+    });
+    const tools = $('div', { class: 'tools' });
+    for (const [k, ic, label] of EDIT_TOOLS[kind]) {
+      modeBtns[k] = $('button', { class: 'tool-b', 'aria-pressed': 'false', onclick: async () => {
+        if (k === 'sig' && !sigPng) { sigPng = await signatureModal(); if (!sigPng) return; }
+        if (k === 'image') { picker.click(); return; }
+        setMode(k);
+      } }, icon(ic, 20), $('span', {}, label));
+      tools.append(modeBtns[k]);
+    }
+    const saveBtn = actionBtn(kind === 'sign' ? 'Save signed PDF' : kind === 'redact' ? 'Redact and save' : 'Save PDF', 'download-simple', () => run(saveBtn, status, () => save()));
+    side.append(group($('span', { class: 'lab' }, 'Add'), tools, picker,
+      kind !== 'redact' ? $('div', { class: 'two' }, field('Text size', size), field('Colour', color)) : null,
+      kind !== 'redact' ? $('button', { class: 'btn ghost sm', onclick: async () => { const s = await signatureModal(); if (s) { sigPng = s; if (mode !== 'sig') setMode('sig'); } } }, 'New signature') : null,
+      hint), saveBtn, status);
+    if (kind === 'redact') side.insertBefore($('div', { class: 'status show info' }, icon('shield-check', 18), $('span', {}, 'Pages with black-out boxes are rebuilt as pictures, so the hidden text is really gone, not just covered.')), saveBtn);
+    setHint();
 
-    const views = [];
+    const pagesEl = $('div', { class: 'pages' });
+    main.append(pagesEl);
+    const avail = Math.min(900, (main.clientWidth || 800) - 4);
     for (let i = 1; i <= pdf.numPages; i++) {
       const page = await pdf.getPage(i);
       const base = page.getViewport({ scale: 1 });
-      const s = Math.min(1.6, Math.max(0.5, (Math.min(860, holder.clientWidth || 860)) / base.width));
-      const { canvas, vp } = await renderPage(pdf, i, { scale: s * (window.devicePixelRatio > 1 ? 2 : 1) });
+      const s = Math.min(1.6, Math.max(0.4, avail / base.width));
+      const { canvas } = await renderPage(pdf, i, { scale: s * Math.min(2, window.devicePixelRatio || 1) });
       const pg = $('div', { class: 'pg', style: `width:${base.width * s}px;aspect-ratio:${base.width}/${base.height}` }, canvas);
       const view = { pg, s, page: i - 1, vp1: base };
-      views.push(view);
       pg.addEventListener('click', (e) => {
         if (!mode || e.target.closest('.it')) return;
         const r = pg.getBoundingClientRect();
-        const k = r.width / (base.width * s); // page may be shrunk by CSS on small screens
+        const k = r.width / (base.width * s);
         place(view, (e.clientX - r.left) / k, (e.clientY - r.top) / k);
       });
       pagesEl.append(pg);
-      void vp;
     }
 
+    const BOX = { highlight: 'rgba(255,214,10,.42)', whiteout: '#ffffff', rect: 'transparent', redact: '#000000' };
     function place(view, x, y) {
       const fs = +size.value * view.s;
       const it = { view, type: mode, x, y, color: color.value, size: +size.value };
-      const el = $('div', { class: 'it' });
-      it.el = el;
-      if (mode === 'sig') {
-        it.png = sigPng; const w = 180 * view.s * 0.75, h = w * sigPng.h / sigPng.w;
-        it.w = w; it.h = h; it.x = x - w / 2; it.y = y - h / 2;
-        el.append($('img', { src: sigPng.url, alt: 'signature' }), $('span', { class: 'rs', title: 'Resize' }, '⤡'));
+      const el = $('div', { class: 'it' }); it.el = el;
+      if (mode === 'sig' || mode === 'image') {
+        const src = mode === 'sig' ? sigPng : imgPick;
+        it.png = src; const w = (mode === 'sig' ? 150 : 200) * view.s, h = w * src.h / src.w;
+        Object.assign(it, { w, h, x: x - w / 2, y: y - h / 2 });
+        el.append($('img', { src: src.url, alt: '' }));
+      } else if (BOX[mode] !== undefined) {
+        const w = (mode === 'redact' ? 140 : 160) * view.s, h = (mode === 'highlight' ? 16 : 30) * view.s;
+        Object.assign(it, { w, h, x: x - w / 2, y: y - h / 2 });
+        el.classList.add('box');
+        el.style.background = BOX[mode];
+        if (mode === 'rect') el.style.border = `2px solid ${it.color}`;
+        if (mode === 'whiteout') el.style.boxShadow = 'inset 0 0 0 1px rgba(0,0,0,.08)';
       } else {
         const t = mode === 'date' ? new Date().toLocaleDateString() : mode === 'tick' ? '✓' : mode === 'cross' ? '✕' : 'Type here';
         const span = $('span', { class: 'tx', contenteditable: mode === 'text' || mode === 'date' ? 'plaintext-only' : 'false', spellcheck: 'false', style: `font-size:${fs}px;color:${it.color}` }, t);
         el.append(span); it.span = span;
         it.y = y - fs * 0.6; it.x = x - 2;
       }
-      el.append($('button', { class: 'x', title: 'Remove', 'aria-label': 'Remove', onclick: (e) => { e.stopPropagation(); el.remove(); items.splice(items.indexOf(it), 1); } }, '✕'),
-        $('span', { class: 'mv', title: 'Drag to move' }, '✥'));
-      position(it);
-      drag(it);
+      if (it.w) el.append($('span', { class: 'rs', title: 'Drag to resize' }, icon('arrows-out', 12)));
+      el.append($('button', { class: 'x', title: 'Remove', 'aria-label': 'Remove', onclick: (e) => { e.stopPropagation(); el.remove(); items.splice(items.indexOf(it), 1); } }, icon('x', 12)),
+        $('span', { class: 'mv', title: 'Drag to move' }, icon('arrows-out', 12)));
+      position(it); drag(it);
       view.pg.append(el);
       items.push(it);
       if (it.type === 'text') { it.span.focus(); document.getSelection().selectAllChildren(it.span); }
-      if (mode !== 'sig') setMode(mode); // one text box per click; keeps signature mode for repeated signing
+      if (!['sig', 'redact', 'highlight', 'whiteout'].includes(mode)) setMode(mode); // one per click for text-like items
     }
     function position(it) {
       const k = it.view.pg.getBoundingClientRect().width / (it.view.vp1.width * it.view.s) || 1;
@@ -679,63 +1108,81 @@ function sign(body) {
       if (it.w) Object.assign(it.el.style, { width: it.w * k + 'px', height: it.h * k + 'px' });
     }
     function drag(it) {
-      const start = (e, kind) => {
+      const start = (e, what) => {
         e.preventDefault(); e.stopPropagation();
         const k = it.view.pg.getBoundingClientRect().width / (it.view.vp1.width * it.view.s) || 1;
         const sx = e.clientX, sy = e.clientY, ox = it.x, oy = it.y, ow = it.w, oh = it.h;
         if (active) active.el.classList.remove('act'); active = it; it.el.classList.add('act');
+        const keepRatio = it.type === 'sig' || it.type === 'image';
         const mv = (ev) => {
           const dx = (ev.clientX - sx) / k, dy = (ev.clientY - sy) / k;
-          if (kind === 'move') { it.x = ox + dx; it.y = oy + dy; }
-          else { it.w = Math.max(20, ow + dx); it.h = it.w * oh / ow; }
+          if (what === 'move') { it.x = ox + dx; it.y = oy + dy; }
+          else { it.w = Math.max(12, ow + dx); it.h = keepRatio ? it.w * oh / ow : Math.max(8, oh + dy); }
           position(it);
         };
         const up = () => { removeEventListener('pointermove', mv); removeEventListener('pointerup', up); };
         addEventListener('pointermove', mv); addEventListener('pointerup', up);
       };
       it.el.querySelector('.mv').addEventListener('pointerdown', (e) => start(e, 'move'));
-      const rs = it.el.querySelector('.rs');
-      if (rs) rs.addEventListener('pointerdown', (e) => start(e, 'resize'));
-      if (it.type === 'sig' || it.type === 'tick' || it.type === 'cross') it.el.addEventListener('pointerdown', (e) => { if (!e.target.closest('button,.rs,.mv')) start(e, 'move'); });
+      it.el.querySelector('.rs')?.addEventListener('pointerdown', (e) => start(e, 'resize'));
+      if (!it.span || it.type === 'tick' || it.type === 'cross') it.el.addEventListener('pointerdown', (e) => { if (!e.target.closest('button,.rs,.mv')) start(e, 'move'); });
     }
     addEventListener('resize', () => items.forEach(position));
 
-    async function saveSigned() {
-      if (!items.length) throw new Error('Add a signature or some text first.');
-      const doc = await loadLib(buf);
+    async function save() {
+      if (!items.length) throw new Error(kind === 'redact' ? 'Add at least one black-out box first.' : 'Add something to the page first.');
+      const doc = await loadLib(ctx);
       const font = await doc.embedFont(L().StandardFonts.Helvetica);
       const sym = await doc.embedFont(L().StandardFonts.ZapfDingbats);
-      const sigCache = new Map();
+      const cache = new Map();
+      const redactPages = new Map();
       for (const it of items) {
         const page = doc.getPage(it.view.page);
         const box = page.getCropBox();
         const s = it.view.s, H = it.view.vp1.height;
         const toPdf = (px, py) => [box.x + px / s, box.y + H - py / s];
-        if (it.type === 'sig') {
-          let img = sigCache.get(it.png);
-          if (!img) { img = await doc.embedPng(it.png.bytes); sigCache.set(it.png, img); }
+        if (it.type === 'redact') { if (!redactPages.has(it.view.page)) redactPages.set(it.view.page, []); redactPages.get(it.view.page).push(it); continue; }
+        if (it.png) {
+          let img = cache.get(it.png);
+          if (!img) { img = await doc.embedPng(it.png.bytes); cache.set(it.png, img); }
           const [x, y] = toPdf(it.x, it.y + it.h);
           page.drawImage(img, { x, y, width: it.w / s, height: it.h / s });
+          continue;
+        }
+        if (BOX[it.type] !== undefined) {
+          const [x, y] = toPdf(it.x, it.y + it.h);
+          const o = { x, y, width: it.w / s, height: it.h / s };
+          if (it.type === 'highlight') page.drawRectangle({ ...o, color: L().rgb(1, 0.84, 0.04), opacity: 0.42 });
+          else if (it.type === 'whiteout') page.drawRectangle({ ...o, color: L().rgb(1, 1, 1) });
+          else page.drawRectangle({ ...o, borderColor: hexRgb(it.color), borderWidth: 2 / s });
           continue;
         }
         const sz = it.size, col = hexRgb(it.color);
         const text = it.span.innerText.replace(/\n$/, '');
         if (!text.trim()) continue;
         const [x, top] = toPdf(it.x + 1, it.y + 1);
-        if (it.type === 'tick' || it.type === 'cross') {
-          page.drawText(it.type === 'tick' ? '✔' : '✘', { x, y: top - sz * 0.85, size: sz, font: sym, color: col });
-          continue;
-        }
-        if (canEncode(font, text)) {
-          text.split('\n').forEach((line, i) => page.drawText(line, { x, y: top - sz * 0.1 - font.heightAtSize(sz, { descender: false }) - i * sz * 1.2, size: sz, font, color: col }));
-        } else {
-          const r = await textPng(text, sz, it.color);
-          page.drawImage(await doc.embedPng(r.bytes), { x, y: top - r.h, width: r.w, height: r.h });
-        }
+        if (it.type === 'tick' || it.type === 'cross') { page.drawText(it.type === 'tick' ? '✔' : '✘', { x, y: top - sz * 0.85, size: sz, font: sym, color: col }); continue; }
+        if (canEncode(font, text)) text.split('\n').forEach((line, i) => page.drawText(line, { x, y: top - sz * 0.1 - font.heightAtSize(sz, { descender: false }) - i * sz * 1.2, size: sz, font, color: col }));
+        else { const r = await textPng(text, sz, it.color); page.drawImage(await doc.embedPng(r.bytes), { x, y: top - r.h, width: r.w, height: r.h }); }
       }
-      download(await doc.save(), `${name}-signed.pdf`);
+      if (!redactPages.size) { download(await doc.save(), `${name}-${kind === 'sign' ? 'signed' : 'edited'}.pdf`); return; }
+      // true redaction: rebuild those pages as pictures with the boxes burned in
+      const out = await L().PDFDocument.create();
+      for (let i = 0; i < doc.getPageCount(); i++) {
+        const boxes = redactPages.get(i);
+        if (!boxes) { const [p] = await out.copyPages(doc, [i]); out.addPage(p); continue; }
+        const dpi = 200 / 72;
+        const { canvas, base } = await renderPage(pdf, i + 1, { scale: dpi });
+        const c2 = canvas.getContext('2d'); c2.fillStyle = '#000';
+        for (const b of boxes) c2.fillRect(b.x / b.view.s * dpi, b.y / b.view.s * dpi, b.w / b.view.s * dpi, b.h / b.view.s * dpi);
+        const jpg = await out.embedJpg(await blobBytes(await canvasBlob(canvas, 'image/jpeg', 0.9)));
+        out.addPage([base.width, base.height]).drawImage(jpg, { x: 0, y: 0, width: base.width, height: base.height });
+      }
+      out.setTitle(''); out.setAuthor(''); out.setSubject(''); out.setKeywords([]);
+      download(await out.save(), `${name}-redacted.pdf`);
+      return `Done: ${redactPages.size} page${redactPages.size > 1 ? 's' : ''} redacted for good. Check the result before you share it.`;
     }
-  });
+  }, { preview: false });
 }
 
 function signatureModal() {
@@ -744,22 +1191,22 @@ function signatureModal() {
     const pad = $('canvas', { class: 'pad' });
     const typed = txt('', 'Type your name');
     const style = sel([['"Segoe Script","Brush Script MT","Snell Roundhand",cursive', 'Script'], ['Georgia,serif', 'Classic'], ['Helvetica,Arial,sans-serif', 'Plain']], '');
-    const typeBox = $('div', { style: 'display:none' }, $('div', { class: 'row' }, field('Your name', typed, 'f grow'), field('Style', style)));
-    const tabs = $('div', { class: 'tabs' });
-    const tb = (k, l) => $('button', { class: 'btn sm ' + (k === tab ? 'on' : 'ghost'), onclick: () => { tab = k; pad.style.display = k === 'draw' ? '' : 'none'; typeBox.style.display = k === 'type' ? '' : 'none'; [...tabs.children].forEach((b, i) => b.className = 'btn sm ' + ((i === 0) === (k === 'draw') ? 'on' : 'ghost')); } }, l);
-    tabs.append(tb('draw', 'Draw'), tb('type', 'Type'));
+    const typeBox = $('div', { style: 'display:none' }, $('div', { class: 'two' }, field('Your name', typed), field('Style', style)));
+    const seg = $('div', { class: 'seg', role: 'tablist' });
+    const tb = (k, l) => $('button', { class: k === tab ? 'on' : '', role: 'tab', onclick: () => { tab = k; pad.style.display = k === 'draw' ? '' : 'none'; typeBox.style.display = k === 'type' ? '' : 'none'; [...seg.children].forEach((b, i) => b.className = (i === 0) === (k === 'draw') ? 'on' : ''); } }, l);
+    seg.append(tb('draw', 'Draw'), tb('type', 'Type'));
     let drawn = false;
     const close = (v) => { m.remove(); resolve(v); };
     const m = $('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Create signature' },
-      $('div', { class: 'box' }, $('h3', {}, 'Your signature'), tabs, pad, typeBox,
-        $('p', { class: 'hint' }, 'It stays on this device and is only added to the PDF you save.'),
-        $('div', { class: 'row', style: 'margin-top:12px' },
+      $('div', { class: 'sheet' }, $('h3', {}, 'Your signature'), seg, pad, typeBox,
+        $('p', { class: 'hint' }, 'It stays on this device and only goes into the PDF you save.'),
+        $('div', { class: 'row end' },
+          $('button', { class: 'btn ghost', onclick: () => { const c = pad.getContext('2d'); c.clearRect(0, 0, pad.width, pad.height); drawn = false; } }, 'Clear'),
+          $('button', { class: 'btn ghost', onclick: () => close(null) }, 'Cancel'),
           $('button', { class: 'btn', onclick: async () => {
             if (tab === 'draw') { if (!drawn) return alert('Draw your signature first.'); close(await trimToPng(pad)); }
             else { if (!typed.value.trim()) return alert('Type your name first.'); const r = await textPng(typed.value.trim(), 40, '#10204a', style.value); close({ ...r, url: URL.createObjectURL(new Blob([r.bytes], { type: 'image/png' })) }); }
-          } }, 'Use this signature'),
-          $('button', { class: 'btn ghost', onclick: () => { const c = pad.getContext('2d'); c.clearRect(0, 0, pad.width, pad.height); drawn = false; } }, 'Clear'),
-          $('button', { class: 'btn ghost', onclick: () => close(null) }, 'Cancel'))));
+          } }, 'Use signature'))));
     m.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(null); });
     document.body.append(m);
     const dpr = window.devicePixelRatio || 1;
@@ -788,44 +1235,71 @@ async function trimToPng(c) {
   return { bytes: await blobBytes(blob), w, h, url: URL.createObjectURL(blob) };
 }
 
-/* ---------- pages ---------- */
+/* ================= pages ================= */
 function home(main) {
+  let cat = 'all', q = '';
+  const out = $('div', { class: 'secs' });
+  const empty = $('p', { class: 'hint center', style: 'display:none' }, 'No tool matches that. Try "merge", "resize", "invoice" or "password".');
+  const PREVIEW = 8;
+  const tiles = (list) => $('div', { class: 'grid' }, list.map((t, i) => $('a', { class: 'tile', href: '#' + t.id, style: `--d:${Math.min(i, 8) * 18}ms` },
+    $('span', { class: 'ti' }, icon(t.ic, 26)), $('h3', {}, t.title), $('p', {}, t.desc))));
+  const section = (title, list, more) => $('section', { class: 'sec' }, $('div', { class: 'sec-h' }, $('h2', {}, title), more), tiles(list));
+  const pick = (k) => { cat = k; [...seg.children].forEach((b) => { const on = b.dataset.k === k; b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on)); if (on) b.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }); draw(); };
+  const draw = () => {
+    const words = q.split(/\s+/).filter(Boolean);
+    const hit = (t) => { const s = `${t.title} ${t.desc} ${t.tags || ''}`.toLowerCase(); return words.every((w) => s.includes(w)); };
+    let secs;
+    if (words.length) { // search looks everywhere, title matches first
+      const list = TOOLS.filter(hit).sort((a, b) => b.title.toLowerCase().includes(words[0]) - a.title.toLowerCase().includes(words[0]));
+      secs = list.length ? [section(`${list.length} tool${list.length > 1 ? 's' : ''} found`, list)] : [];
+    } else if (cat === 'all') {
+      secs = CATS.slice(1).map(([k, l]) => {
+        let list = TOOLS.filter((t) => t.cat === k); const n = list.length;
+        if (k === 'pdf') list = PDF_TOP.map((id) => list.find((t) => t.id === id));
+        return section(l, list.slice(0, PREVIEW), n > PREVIEW ? $('button', { class: 'more-b', type: 'button', onclick: () => { pick(k); bar.scrollIntoView({ block: 'start' }); } }, `See all ${n}`) : null);
+      });
+    } else if (cat === 'pdf') secs = PDF_GROUPS.map(([g, l]) => section(l, TOOLS.filter((t) => t.group === g)));
+    else secs = [section(CATS.find(([k]) => k === cat)[1], TOOLS.filter((t) => t.cat === cat))];
+    out.replaceChildren(...secs);
+    empty.style.display = secs.length ? 'none' : '';
+  };
+  const seg = $('div', { class: 'seg cats', role: 'group', 'aria-label': 'Tool categories' }, CATS.map(([k, l]) => $('button', { type: 'button', 'data-k': k, class: k === cat ? 'on' : '', 'aria-pressed': String(k === cat), onclick: () => { search.value = q = ''; pick(k); } }, l)));
+  const search = $('input', { type: 'search', placeholder: `Search ${TOOLS.length} tools`, 'aria-label': 'Search tools', oninput: () => { q = search.value.trim().toLowerCase(); draw(); } });
+  const bar = $('div', { class: 'bar' }, seg, $('label', { class: 'search' }, icon('magnifying-glass', 18), search));
   main.append(
-    $('section', { class: 'hero' },
-      $('h1', {}, 'Every PDF tool you pay for. Free.'),
-      $('p', {}, 'Merge, split, compress, sign and convert PDFs. Everything runs inside your browser, so your files are never uploaded. No account, no limits, no watermark.')),
-    $('div', { class: 'wrap' },
-      $('nav', { class: 'grid', 'aria-label': 'PDF tools' }, TOOLS.map((t) => $('a', { class: 'card', href: '#' + t.id },
-        $('span', { class: 'ic', 'aria-hidden': 'true' }, t.ic), $('span', {}, $('h2', {}, t.title), $('p', {}, t.desc))))),
-      $('section', { class: 'compare' },
-        $('h2', {}, 'What paid PDF sites charge for, and what you get here'),
-        $('table', {},
-          $('thead', {}, $('tr', {}, $('th', {}, 'Feature'), $('th', {}, 'PDF Bench'), $('th', {}, 'Typical free plan'))),
-          $('tbody', {}, [
-            ['Files per day', 'Unlimited', 'Often limited per day'],
-            ['File size', 'Limited only by your device', 'Often capped on free plans'],
-            ['Your files', 'Never leave your device', 'Usually uploaded to a server'],
-            ['Batch merge / convert', 'Yes', 'Often a paid feature'],
-            ['Sign PDFs', 'Yes, unlimited', 'Often limited'],
-            ['Account needed', 'No', 'Often yes'],
-            ['Works offline', 'Yes, after first visit', 'Usually not'],
-          ].map((r) => $('tr', {}, r.map((c) => $('td', {}, c)))))))),
+    $('section', { class: 'hero wrap' },
+      $('h1', {}, 'Everyday tools, all in one place.', $('br'), $('span', {}, 'Free, and private.')),
+      $('p', {}, `${TOOLS.length} tools for PDFs, photos, sound, text and work. They run in your browser, so your files are never uploaded.`)),
+    $('section', { class: 'wrap tools-sec' }, bar, out, empty),
+    $('section', { class: 'wrap bento' },
+      $('div', { class: 'b big' }, icon('shield-check', 34), $('h2', {}, 'Your files never leave your device.'), $('p', {}, 'Many online tools upload your files to their servers. Here, every tool runs inside your browser, so passports, contracts and family photos stay with you.')),
+      $('div', { class: 'b' }, icon('infinity', 30), $('h2', {}, 'No paid plan'), $('p', {}, 'No daily cap, no watermark and no account. Very large files depend on how much memory your device has.')),
+      $('div', { class: 'b' }, icon('wifi-slash', 30), $('h2', {}, 'Works offline'), $('p', {}, 'After your first visit, the tools keep working without internet.'))),
   );
-  document.title = 'PDF Bench – free PDF tools, no upload, no limits';
+  draw();
+  document.title = `Bench: ${TOOLS.length} free tools, no upload`;
 }
 
 function route() {
   const main = document.getElementById('main');
+  for (const fn of leaving.splice(0)) try { fn(); } catch (e) { console.error(e); }
   main.replaceChildren();
   const id = location.hash.slice(1);
   const t = TOOLS.find((x) => x.id === id);
-  if (!t) { home(main); return; }
-  const body = $('div');
-  main.append($('section', { class: 'tool' }, $('div', { class: 'wrap' },
-    $('a', { class: 'back', href: '#' }, '← All tools'),
-    $('h1', {}, t.title), $('p', { class: 'lead' }, t.desc + ' Free, no upload.'), body)));
-  document.title = `${t.title} – free, no upload | PDF Bench`;
-  t.run(body);
+  if (!t) { home(main); }
+  else {
+    const body = $('div', { class: 'tool-body' });
+    main.append($('section', { class: 'tool wrap' },
+      $('a', { class: 'back', href: '#' }, icon('arrow-left', 16), 'All tools'),
+      $('header', { class: 'tool-h' }, $('span', { class: 'ti lg' }, icon(t.ic, 30)), $('div', {}, $('h1', {}, t.title), $('p', {}, t.desc))),
+      body));
+    document.title = `${t.title}: free, no upload | Bench`;
+    if (t.cat === 'pdf' || PDF_MAKERS.includes(t.id)) {
+      if (!pdfjs || !window.PDFLib) body.append($('p', { class: 'hint center' }, 'Getting the tool ready…'));
+      loadPdf().then(() => { if (body.isConnected) { body.replaceChildren(); t.run(body); } }, () => { if (body.isConnected) body.replaceChildren($('div', { class: 'status show err' }, icon('x', 18), $('span', {}, 'The tool could not load. Check your connection, then try again.'), $('button', { class: 'btn ghost sm', onclick: route }, 'Try again'))); });
+    } else t.run(body);
+  }
+  main.classList.remove('enter'); void main.offsetWidth; main.classList.add('enter');
   main.focus({ preventScroll: true });
   scrollTo(0, 0);
 }
@@ -833,6 +1307,4 @@ addEventListener('hashchange', route);
 route();
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
-
-// exposed for automated tests only
-window.__pdfbench = { parseRanges, TOOLS };
+window.__pdfbench = { parseRanges, TOOLS, sniff };
