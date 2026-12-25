@@ -11,6 +11,8 @@
   "license": "ISC",
   "dependencies": {
     "@cantoo/pdf-lib": "^2.11.1",
+    "@fontsource-variable/anybody": "^6.0.0",
+    "@fontsource-variable/familjen-grotesk": "^6.0.0",
     "@phosphor-icons/core": "^2.1.1",
     "dompurify": "^3.5.2",
     "fflate": "^0.8.4",

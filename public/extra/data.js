@@ -1,6 +1,6 @@
 // Extra tools: CSV viewer, VAT/GST, compound interest, CSS gradient.
 export default (h) => {
-  const { $, icon, dropzone, statusBox, run, field, sel, num, check, actionBtn, group, workspace, download, fmtSize, baseName, onLeave } = h;
+  const { $, icon, dropzone, statusBox, run, field, sel, num, check, actionBtn, group, workspace, download, fmtSize, baseName, onLeave, cheer } = h;
 
   const panel = (body) => { const d = $('div'); body.append(d); return workspace(d); };
   const hint = (t) => $('p', { class: 'hint' }, t);
@@ -15,7 +15,7 @@ export default (h) => {
   const copyBtn = (get, label = 'Copy') => {
     const t = $('span', {}, label);
     return $('button', { class: 'btn ghost wide', type: 'button', onclick: async () => {
-      try { await navigator.clipboard.writeText(get()); t.textContent = 'Copied'; } catch { t.textContent = 'Copy was blocked'; }
+      try { await navigator.clipboard.writeText(get()); cheer('copy'); t.textContent = 'Copied'; } catch { t.textContent = 'Copy was blocked'; }
       setTimeout(() => { t.textContent = label; }, 1400);
     } }, icon('copy', 18), t);
   };

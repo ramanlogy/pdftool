@@ -1,11 +1,11 @@
 {
-  "name": "Bench",
-  "short_name": "Bench",
+  "name": "Coffee with Tools",
+  "short_name": "Coffee with Tools",
   "description": "Free everyday tools that run in your browser. No upload.",
   "start_url": "./",
   "display": "standalone",
-  "background_color": "#f5f5f7",
-  "theme_color": "#0071e3",
+  "background_color": "#ffe23a",
+  "theme_color": "#17104d",
   "icons": [
     {
       "src": "icon.svg",

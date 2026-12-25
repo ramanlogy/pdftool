@@ -1,5 +1,6 @@
 import { zipSync } from './vendor/fflate.mjs';
 import { ICONS } from './icons.js';
+import { cheer, soundOn, setSound } from './sound.js';
 import { moreTools } from './more.js';
 import extraImages from './extra/images.js';
 import extraMedia from './extra/media.js';
@@ -41,7 +42,7 @@ const blobBytes = async (b) => new Uint8Array(await b.arrayBuffer());
 const MM = 72 / 25.4;
 const SIZES = { a4: [595.28, 841.89], letter: [612, 792], legal: [612, 1008], a3: [841.89, 1190.55], a5: [419.53, 595.28] };
 
-let lastDownload = null;
+let lastDownload = null, working = 0; // while a tool works, its sound waits for the end
 function download(bytes, name, type = 'application/pdf') {
   const blob = bytes instanceof Blob ? bytes : new Blob([bytes], { type });
   lastDownload = { blob, name };
@@ -49,6 +50,7 @@ function download(bytes, name, type = 'application/pdf') {
   const a = $('a', { href: url, download: name });
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
+  if (!working) cheer();
 }
 const TYPES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', txt: 'text/plain', pdf: 'application/pdf' };
 const guessType = (n) => TYPES[n.split('.').pop().toLowerCase()] || 'application/octet-stream';
@@ -274,15 +276,16 @@ async function run(btn, status, fn) {
   const label = [...btn.childNodes];
   btn.disabled = true; btn.replaceChildren($('span', { class: 'spin', 'aria-hidden': 'true' }), 'Working…');
   status.set('info', 'Working… big files can take a little while.');
-  const before = lastDownload;
+  const before = lastDownload; working++;
   try {
     const msg = await fn((m) => status.set('info', m));
     const again = lastDownload && lastDownload !== before ? lastDownload : null;
     status.set('ok', msg || 'Done. Your download has started.', again ? $('button', { class: 'btn ghost sm', onclick: () => download(again.blob, again.name) }, icon('download-simple', 16), 'Download again') : null);
+    cheer();
   } catch (e) {
     console.error(e);
     status.set('err', friendly(e));
-  } finally { btn.disabled = false; btn.replaceChildren(...label); }
+  } finally { working--; btn.disabled = false; btn.replaceChildren(...label); }
 }
 const field = (label, input, cls = 'f') => $('label', { class: cls }, $('span', {}, label), input);
 function sel(opts, value) {
@@ -396,7 +399,7 @@ const TOOLS = [
   { id: 'unlock', cat: 'security', ic: 'lock-open', title: 'Unlock PDF', desc: 'Remove the password from a PDF you can open.', run: unlock },
   { id: 'redact', cat: 'security', ic: 'eye-slash', title: 'Redact PDF', desc: 'Black out private details for good, not just on top.', run: (b) => editor(b, 'redact') },
 ].map((t) => ({ ...t, group: t.cat, cat: 'pdf', tags: 'pdf' }));
-const KIT = { $, icon, dropzone, statusBox, run, field, sel, num, txt, check, actionBtn, group, workspace, download, downloadMany, fmtSize, baseName, canvasBlob, blobBytes, fileList, textPng, canEncode, L, SIZES, onLeave };
+const KIT = { $, icon, dropzone, statusBox, run, field, sel, num, txt, check, actionBtn, group, workspace, download, downloadMany, fmtSize, baseName, canvasBlob, blobBytes, fileList, textPng, canEncode, L, SIZES, onLeave, cheer };
 TOOLS.push(...moreTools(KIT), ...extraImages(KIT), ...extraMedia(KIT), ...extraData(KIT));
 
 /* ---------- Organize ---------- */
@@ -759,7 +762,7 @@ function pdfToText(body) {
     const area = $('textarea', { class: 'write', readonly: true, 'aria-label': 'Text from the PDF' });
     const status = statusBox();
     const dl = actionBtn('Download .txt', 'download-simple', () => download(new Blob([area.value], { type: 'text/plain;charset=utf-8' }), `${name}.txt`));
-    const copy = $('button', { class: 'btn ghost wide', onclick: async () => { await navigator.clipboard.writeText(area.value); status.set('ok', 'Copied.'); } }, 'Copy all');
+    const copy = $('button', { class: 'btn ghost wide', onclick: async () => { await navigator.clipboard.writeText(area.value); cheer('copy'); status.set('ok', 'Copied.'); } }, 'Copy all');
     main.append(area); side.append(dl, copy, status);
     let out = '';
     for (let i = 1; i <= pdf.numPages; i++) {
@@ -1236,14 +1239,52 @@ async function trimToPng(c) {
 }
 
 /* ================= pages ================= */
+/** Home page opponents: second headline line, and the tool that beats it. One is picked at random per visit. */
+const FIGHTS = [['locked PDF', 'unlock'], ['40 MB PDF', 'compress'], ['sideways scan', 'rotate'], ['giant photo', 'compress-image'], ['loose pages', 'merge'], ['unsigned form', 'sign'], ['blank invoice', 'invoice'], ['broken PDF', 'repair'], ['mystery ZIP', 'open-zip'], ['90-page PDF', 'split']];
+const CHAMP = `<circle cx="160" cy="176" r="158" fill="#3ddc97"/><g stroke="#17104d" stroke-width="7" stroke-linejoin="round" stroke-linecap="round">
+<path class="cape" fill="#1c9ef0" d="M92 118C60 170 44 240 22 300c40-8 60 10 92-2 36 12 60-10 94 2 26-10 50 6 84-2-26-60-40-130-68-180z"/>
+<path fill="#fff" d="M126 286v30h-24c-8 0-10 14 0 14h46v-44zM176 286v44h46c10 0 8-14 0-14h-24v-30z"/>
+<g class="arm"><path fill="none" stroke-width="37" d="M84 208C44 216 24 186 40 136"/><path fill="none" stroke="#ff5fa2" stroke-width="23" d="M84 208C44 216 24 186 40 136"/><circle cx="42" cy="118" r="23" fill="#ff5fa2"/><path fill="none" d="M34 110v14M46 108v14"/></g>
+<path fill="none" stroke-width="37" d="M236 146c52-14 66 66-8 84"/><path fill="none" stroke="#ff5fa2" stroke-width="23" d="M236 146c52-14 66 66-8 84"/>
+<path fill="#ff5fa2" d="M72 96h176l-14 166c-2 22-16 32-36 32h-76c-20 0-34-10-36-32z"/>
+<ellipse cx="160" cy="96" rx="88" ry="22" fill="#fff"/><ellipse cx="160" cy="98" rx="70" ry="13" fill="#6b2f1a"/>
+<path fill="#ffe23a" d="M160 176c-12-34-52-46-74-30 0 44 22 62 48 58-8 14-8 48 26 48s34-34 26-48c26 4 48-14 48-58-22-16-62-4-74 30z"/>
+<path fill="#fff" d="M100 160c22-6 40 4 46 24-20 8-42 0-46-24zM220 160c-22-6-40 4-46 24 20 8 42 0 46-24z"/>
+<circle cx="130" cy="176" r="5" fill="#17104d"/><circle cx="190" cy="176" r="5" fill="#17104d"/>
+<path fill="#fff" d="M140 222h40c0 22-40 22-40 0z"/>
+<path fill="#3ddc97" d="M160 124l6 12 13 2-9 9 2 13-12-6-12 6 2-13-9-9 13-2z" stroke-width="5"/>
+<path fill="none" d="M132 62c-14-16 12-24 0-42M170 62c-14-16 12-24 0-42"/></g>`;
+/** Poster setting: change the letter width first, then the size, until the line fills the measure. */
+function fitLine(el, width) {
+  const target = Math.min(width * 0.17, 200);
+  el.style.fontSize = '100px';
+  const at = (w) => { el.style.fontStretch = w + '%'; return el.offsetWidth * target / 100; };
+  let lo = 50, hi = 150;
+  for (let i = 0; i < 7; i++) { const mid = (lo + hi) / 2; if (at(mid) < width) lo = mid; else hi = mid; }
+  el.style.fontSize = Math.min(target * width / at(lo), target * 1.3) + 'px';
+}
+function fightPoster() {
+  const [name, id] = FIGHTS[Math.floor(Math.random() * FIGHTS.length)];
+  const l1 = $('span', { class: 'ln' }, 'You vs. the '), l2 = $('span', { class: 'ln' }, name), h1 = $('h1', {}, l1, l2);
+  const champ = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  champ.setAttribute('viewBox', '-4 14 328 277'); champ.setAttribute('class', 'champ'); champ.setAttribute('aria-hidden', 'true'); champ.innerHTML = CHAMP;
+  const fit = () => { const w = h1.clientWidth; if (w) { fitLine(l1, w); fitLine(l2, w); } };
+  const ro = new ResizeObserver(fit); ro.observe(h1); onLeave(() => ro.disconnect());
+  document.fonts?.load('900 100px Anybody').then(fit, () => {});
+  return $('section', { class: 'hero' }, $('div', { class: 'wrap' },
+    $('div', { class: 'pitch' }, h1,
+      $('p', {}, `${TOOLS.length} free tools for PDFs, photos, sound, text and work. They run in your browser, so your files are never uploaded.`),
+      $('a', { class: 'btn big', href: '#' + id }, `Win with ${TOOLS.find((t) => t.id === id).title}`)),
+    champ));
+}
 function home(main) {
   let cat = 'all', q = '';
   const out = $('div', { class: 'secs' });
-  const empty = $('p', { class: 'hint center', style: 'display:none' }, 'No tool matches that. Try "merge", "resize", "invoice" or "password".');
+  const empty = $('p', { class: 'hint center none', style: 'display:none' }, 'No tool matches that. Try "merge", "resize", "invoice" or "password".');
   const PREVIEW = 8;
-  const tiles = (list) => $('div', { class: 'grid' }, list.map((t, i) => $('a', { class: 'tile', href: '#' + t.id, style: `--d:${Math.min(i, 8) * 18}ms` },
+  const tiles = (list) => $('div', { class: 'grid' }, list.map((t) => $('a', { class: 'tile', href: '#' + t.id, 'data-cat': t.cat },
     $('span', { class: 'ti' }, icon(t.ic, 26)), $('h3', {}, t.title), $('p', {}, t.desc))));
-  const section = (title, list, more) => $('section', { class: 'sec' }, $('div', { class: 'sec-h' }, $('h2', {}, title), more), tiles(list));
+  const section = (title, list, more, k) => $('section', { class: 'sec', 'data-cat': k }, $('div', { class: 'wrap' }, $('div', { class: 'sec-h' }, $('h2', { class: title.length < 6 ? 'short' : '' }, title), more), tiles(list)));
   const pick = (k) => { cat = k; [...seg.children].forEach((b) => { const on = b.dataset.k === k; b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on)); if (on) b.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }); draw(); };
   const draw = () => {
     const words = q.split(/\s+/).filter(Boolean);
@@ -1251,33 +1292,30 @@ function home(main) {
     let secs;
     if (words.length) { // search looks everywhere, title matches first
       const list = TOOLS.filter(hit).sort((a, b) => b.title.toLowerCase().includes(words[0]) - a.title.toLowerCase().includes(words[0]));
-      secs = list.length ? [section(`${list.length} tool${list.length > 1 ? 's' : ''} found`, list)] : [];
+      secs = list.length ? [section(`${list.length} tool${list.length > 1 ? 's' : ''} found`, list, null, 'search')] : [];
     } else if (cat === 'all') {
       secs = CATS.slice(1).map(([k, l]) => {
         let list = TOOLS.filter((t) => t.cat === k); const n = list.length;
         if (k === 'pdf') list = PDF_TOP.map((id) => list.find((t) => t.id === id));
-        return section(l, list.slice(0, PREVIEW), n > PREVIEW ? $('button', { class: 'more-b', type: 'button', onclick: () => { pick(k); bar.scrollIntoView({ block: 'start' }); } }, `See all ${n}`) : null);
+        return section(l, list.slice(0, PREVIEW), n > PREVIEW ? $('button', { class: 'more-b', type: 'button', onclick: () => { pick(k); strip.scrollIntoView({ block: 'start' }); } }, `See all ${n}`) : null, k);
       });
-    } else if (cat === 'pdf') secs = PDF_GROUPS.map(([g, l]) => section(l, TOOLS.filter((t) => t.group === g)));
-    else secs = [section(CATS.find(([k]) => k === cat)[1], TOOLS.filter((t) => t.cat === cat))];
+    } else if (cat === 'pdf') secs = PDF_GROUPS.map(([g, l]) => section(l, TOOLS.filter((t) => t.group === g), null, 'pdf'));
+    else secs = [section(CATS.find(([k]) => k === cat)[1], TOOLS.filter((t) => t.cat === cat), null, cat)];
     out.replaceChildren(...secs);
     empty.style.display = secs.length ? 'none' : '';
   };
-  const seg = $('div', { class: 'seg cats', role: 'group', 'aria-label': 'Tool categories' }, CATS.map(([k, l]) => $('button', { type: 'button', 'data-k': k, class: k === cat ? 'on' : '', 'aria-pressed': String(k === cat), onclick: () => { search.value = q = ''; pick(k); } }, l)));
+  const seg = $('div', { class: 'seg cats', role: 'group', 'aria-label': 'Tool categories' }, CATS.map(([k, l]) => $('button', { type: 'button', 'data-k': k, 'data-cat': k, class: k === cat ? 'on' : '', 'aria-pressed': String(k === cat), onclick: () => { search.value = q = ''; pick(k); } }, l)));
   const search = $('input', { type: 'search', placeholder: `Search ${TOOLS.length} tools`, 'aria-label': 'Search tools', oninput: () => { q = search.value.trim().toLowerCase(); draw(); } });
-  const bar = $('div', { class: 'bar' }, seg, $('label', { class: 'search' }, icon('magnifying-glass', 18), search));
+  const strip = $('div', { class: 'strip-bar' }, $('div', { class: 'wrap bar' }, seg, $('label', { class: 'search' }, icon('magnifying-glass', 18), search)));
   main.append(
-    $('section', { class: 'hero wrap' },
-      $('h1', {}, 'Everyday tools, all in one place.', $('br'), $('span', {}, 'Free, and private.')),
-      $('p', {}, `${TOOLS.length} tools for PDFs, photos, sound, text and work. They run in your browser, so your files are never uploaded.`)),
-    $('section', { class: 'wrap tools-sec' }, bar, out, empty),
-    $('section', { class: 'wrap bento' },
-      $('div', { class: 'b big' }, icon('shield-check', 34), $('h2', {}, 'Your files never leave your device.'), $('p', {}, 'Many online tools upload your files to their servers. Here, every tool runs inside your browser, so passports, contracts and family photos stay with you.')),
-      $('div', { class: 'b' }, icon('infinity', 30), $('h2', {}, 'No paid plan'), $('p', {}, 'No daily cap, no watermark and no account. Very large files depend on how much memory your device has.')),
-      $('div', { class: 'b' }, icon('wifi-slash', 30), $('h2', {}, 'Works offline'), $('p', {}, 'After your first visit, the tools keep working without internet.'))),
+    fightPoster(), strip, out, empty,
+    $('section', { class: 'rules' }, $('div', { class: 'wrap' },
+      $('div', { class: 'lead' }, $('h2', {}, 'Your files never leave your device.'), $('p', {}, 'Many online tools upload your files to their servers. Here, every tool runs inside your browser, so passports, contracts and family photos stay with you.')),
+      $('div', {}, $('h2', {}, 'No paid plan'), $('p', {}, 'No daily cap, no watermark and no account. Very large files depend on how much memory your device has.')),
+      $('div', {}, $('h2', {}, 'Works offline'), $('p', {}, 'After your first visit, the tools keep working without internet.')))),
   );
   draw();
-  document.title = `Bench: ${TOOLS.length} free tools, no upload`;
+  document.title = `Coffee with Tools: ${TOOLS.length} free tools, no upload`;
 }
 
 function route() {
@@ -1286,6 +1324,7 @@ function route() {
   main.replaceChildren();
   const id = location.hash.slice(1);
   const t = TOOLS.find((x) => x.id === id);
+  document.body.dataset.cat = t ? t.cat : 'home';
   if (!t) { home(main); }
   else {
     const body = $('div', { class: 'tool-body' });
@@ -1293,7 +1332,7 @@ function route() {
       $('a', { class: 'back', href: '#' }, icon('arrow-left', 16), 'All tools'),
       $('header', { class: 'tool-h' }, $('span', { class: 'ti lg' }, icon(t.ic, 30)), $('div', {}, $('h1', {}, t.title), $('p', {}, t.desc))),
       body));
-    document.title = `${t.title}: free, no upload | Bench`;
+    document.title = `${t.title}: free, no upload | Coffee with Tools`;
     if (t.cat === 'pdf' || PDF_MAKERS.includes(t.id)) {
       if (!pdfjs || !window.PDFLib) body.append($('p', { class: 'hint center' }, 'Getting the tool ready…'));
       loadPdf().then(() => { if (body.isConnected) { body.replaceChildren(); t.run(body); } }, () => { if (body.isConnected) body.replaceChildren($('div', { class: 'status show err' }, icon('x', 18), $('span', {}, 'The tool could not load. Check your connection, then try again.'), $('button', { class: 'btn ghost sm', onclick: route }, 'Try again'))); });
@@ -1305,6 +1344,11 @@ function route() {
 }
 addEventListener('hashchange', route);
 route();
+
+const mute = document.getElementById('sound');
+const drawMute = () => { mute.setAttribute('aria-pressed', String(soundOn())); mute.title = soundOn() ? 'Finish sound is on' : 'Finish sound is off'; mute.replaceChildren(icon(soundOn() ? 'speaker-high' : 'speaker-slash', 22)); };
+mute.addEventListener('click', () => { setSound(!soundOn()); drawMute(); cheer(); }); // turning it on plays it
+drawMute();
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 window.__pdfbench = { parseRanges, TOOLS, sniff };

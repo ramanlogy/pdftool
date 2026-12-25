@@ -2,7 +2,7 @@
 import { zipSync, unzipSync } from './vendor/fflate.mjs';
 
 export function moreTools(kit) {
-  const { $, icon, dropzone, statusBox, run, field, sel, num, txt, check, actionBtn, group, workspace, download, downloadMany, fmtSize, baseName, canvasBlob, blobBytes, fileList, textPng, canEncode, L, SIZES, onLeave } = kit;
+  const { $, icon, dropzone, statusBox, run, field, sel, num, txt, check, actionBtn, group, workspace, download, downloadMany, fmtSize, baseName, canvasBlob, blobBytes, fileList, textPng, canEncode, L, SIZES, onLeave, cheer } = kit;
 
   /* ================= shared pieces ================= */
   const panel = (body) => { const h = $('div'); body.append(h); return workspace(h); };
@@ -12,7 +12,7 @@ export function moreTools(kit) {
   const copyBtn = (get, label = 'Copy') => {
     const b = $('button', { class: 'btn ghost wide', type: 'button', onclick: async () => {
       let msg = 'Copied';
-      try { await navigator.clipboard.writeText(get()); } catch { msg = 'Copy was blocked'; }
+      try { await navigator.clipboard.writeText(get()); cheer('copy'); } catch { msg = 'Copy was blocked'; }
       t.textContent = msg; setTimeout(() => { t.textContent = label; }, 1400);
     } }, icon('copy', 18));
     const t = $('span', {}, label); b.append(t); return b;
@@ -223,7 +223,7 @@ export function moreTools(kit) {
   function pickColours(body) {
     oneImage(body, ({ main, side, c }) => {
       const sw = $('div', { class: 'swatches' }), ctx = c.getContext('2d', { willReadFrequently: true });
-      const add = (h, front) => { const b = $('button', { class: 'sw', title: 'Copy ' + h, onclick: () => navigator.clipboard.writeText(h).then(() => { b.lastChild.textContent = 'Copied'; setTimeout(() => { b.lastChild.textContent = h; }, 900); }, () => {}) }, $('i', { style: `background:${h}` }), $('span', {}, h)); front ? sw.prepend(b) : sw.append(b); };
+      const add = (h, front) => { const b = $('button', { class: 'sw', title: 'Copy ' + h, onclick: () => navigator.clipboard.writeText(h).then(() => { cheer('copy'); b.lastChild.textContent = 'Copied'; setTimeout(() => { b.lastChild.textContent = h; }, 900); }, () => {}) }, $('i', { style: `background:${h}` }), $('span', {}, h)); front ? sw.prepend(b) : sw.append(b); };
       const s = scaled(c, 80, 80 * c.height / c.width), d = s.getContext('2d').getImageData(0, 0, s.width, s.height).data, m = new Map();
       for (let i = 0; i < d.length; i += 4) { if (d[i + 3] < 128) continue; const k = (d[i] >> 5) << 6 | (d[i + 1] >> 5) << 3 | d[i + 2] >> 5, v = m.get(k) || [0, 0, 0, 0]; v[0]++; v[1] += d[i]; v[2] += d[i + 1]; v[3] += d[i + 2]; m.set(k, v); }
       [...m.values()].sort((a, b) => b[0] - a[0]).slice(0, 8).forEach((v) => add(hex(...[1, 2, 3].map((i) => Math.round(v[i] / v[0])))));

@@ -1,6 +1,6 @@
 // Offline cache. Bump VERSION on every release so users get the new files.
-const VERSION = 'bench-v3';
-const FILES = ['./', 'index.html', 'style.css', 'app.js', 'more.js', 'extra/images.js', 'extra/media.js', 'extra/data.js', 'icons.js', 'icon.svg', 'manifest.webmanifest',
+const VERSION = 'coffee-with-tools-v7';
+const FILES = ['./', 'index.html', 'style.css', 'app.js', 'more.js', 'extra/images.js', 'extra/media.js', 'extra/data.js', 'icons.js', 'sound.js', 'icon.svg', 'fonts/anybody.woff2', 'fonts/anybody-ext.woff2', 'fonts/familjen.woff2', 'fonts/familjen-ext.woff2', 'manifest.webmanifest',
   'vendor/pdf-lib.min.js', 'vendor/pdf.min.mjs', 'vendor/pdf.worker.min.mjs', 'vendor/fflate.mjs',
   'vendor/marked.mjs', 'vendor/purify.mjs', 'vendor/gifenc.mjs', 'vendor/qrcode.mjs', 'vendor/barcode.js'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(VERSION).then((c) => c.addAll(FILES)).then(() => self.skipWaiting())); });
